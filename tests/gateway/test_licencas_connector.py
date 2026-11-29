@@ -30,6 +30,7 @@ import gateway.licencas_bridge as lb
 import gateway.licencas_client as lc
 import gateway.licencas_connector as lcn
 import gateway.licencas_delivery as ld
+import gateway.licencas_inbound as li
 import gateway.licencas_journal as lj
 from tests.gateway.test_licencas_bridge import (
     GOOD_STATS,
@@ -1001,3 +1002,332 @@ def test_s_nothing_from_the_pieces_is_redefined() -> None:
         "ConnectorState",
         "PassReport",
     } <= names
+
+
+# ---------------------------------------------------------------- U10 --once (U10-ONE-SHOT-SPEC-v1)
+
+FORBIDDEN_IN_ONCE = (
+    (lcn.LicencasConnector, "run_pass"),
+    (lcn.LicencasConnector, "_purge"),
+    (lcn.LicencasConnector, "_resume"),
+    (lcn.LicencasConnector, "_charge"),
+    (lcn.LicencasConnector, "_entry"),
+    (ld.LicencasDelivery, "reconcile"),
+    (ld.LicencasDelivery, "deliver_one"),
+    (li.LicencasInbound, "resume_captured"),
+)
+FORBIDDEN_OPS = {"listCaptured", "claimDue", "prepareIntent", "confirmReceipt"}
+
+
+def forbid_routine(monkeypatch: pytest.MonkeyPatch) -> None:
+    for owner, name in FORBIDDEN_IN_ONCE:
+
+        async def refuse(*_args: object, _name: str = name, **_kw: object) -> None:
+            raise AssertionError(f"{_name} must not run in once mode")
+
+        monkeypatch.setattr(owner, name, refuse)
+
+
+def mono_of(world: World) -> Callable[[], float]:
+    return world.clock.epoch
+
+
+def once(world: World, stop: asyncio.Event | None = None) -> lcn.OnceReport:
+    connector = world.make_connector(monotonic=mono_of(world))
+    return world.run(connector.run_once(stop or asyncio.Event()))
+
+
+def claim_limits(world: World) -> list[object]:
+    return [
+        json.loads(r.body)["limit"]
+        for r in world.a1.requests
+        if FakeA1.label(r) == "claim"
+    ]
+
+
+def test_once_two_leases_selects_only_the_first_with_limit_one_and_confirms_reply(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    forbid_routine(monkeypatch)
+    world.a1.leases.extend([world.lease(1), world.lease(2)])
+    world.reset()
+    report = once(world)
+    assert report == lcn.OnceReport(
+        lcn.OnceCode.REPLY_CONFIRMED,
+        1,
+        li.Settlement.SETTLED,
+        lb.ReceiptState.CONFIRMED,
+    )
+    assert claim_limits(world) == [1]
+    assert len(world.a1.leases) == 1  # B segue pendente, nunca reservada
+    assert len(world.acks) == 1 and len(world.a1.sent) == 1
+    (sent,) = world.a1.sent
+    assert sent["attempt_id"].startswith("lic-r1-")
+    assert not FORBIDDEN_OPS & set(world.router.calls())
+    first: dict[str, int] = {}
+    for index, tag in enumerate(world.log):
+        first.setdefault(tag, index)
+    assert (
+        first["facade:ingestEnvelope"] < first["bridge:send"] < first["bridge:ack"]
+    ), world.log
+
+
+def test_once_empty_claims_wait_with_limit_one_and_health_before_each_claim(
+    world: World,
+) -> None:
+    empty = Resp(200, {"leases": []})
+    world.bridge_on("claim", empty, empty)
+    world.a1.leases.append(world.lease())
+    world.reset()
+    report = once(world)
+    assert report.code is lcn.OnceCode.REPLY_CONFIRMED and report.selected == 1
+    assert claim_limits(world) == [1, 1, 1]
+    assert world.sleeps == [lcn.ONCE_POLL_S, lcn.ONCE_POLL_S]
+    assert world.a1_labels().count("health") == 3
+    assert len(world.acks) == 1
+
+
+def test_once_empty_inbox_ends_no_message_at_the_monotonic_deadline_touching_nothing(
+    world: World,
+) -> None:
+    report = once(world)
+    assert report == lcn.OnceReport(lcn.OnceCode.NO_MESSAGE, 0, None, None)
+    assert sum(world.sleeps) == pytest.approx(lcn.ONCE_WAIT_S, abs=lcn.ONCE_POLL_S)
+    assert world.router.calls() == [] and world.a1.sent == [] and world.acks == []
+
+
+def test_once_deadline_ignores_the_utc_clock_going_backwards(world: World) -> None:
+    ticks = {"mono": 0.0}
+
+    async def sleep(seconds: float) -> None:
+        ticks["mono"] += seconds
+        world.clock.advance(-10_000)
+
+    connector = world.make_connector(sleep=sleep, monotonic=lambda: ticks["mono"])
+    report = world.run(connector.run_once(asyncio.Event()))
+    assert report.code is lcn.OnceCode.NO_MESSAGE
+    assert ticks["mono"] <= lcn.ONCE_WAIT_S + lcn.ONCE_POLL_S
+
+
+def test_once_claim_failure_never_claims_again(world: World) -> None:
+    world.bridge_on("claim", Resp(500, {"error": "boom"}))
+    world.a1.leases.append(world.lease())
+    world.reset()
+    report = once(world)
+    assert report.code is lcn.OnceCode.FAILED and report.selected == 0
+    assert claim_limits(world) == [1] and len(world.a1.leases) == 1
+    assert world.router.calls() == [] and world.acks == []
+
+
+def test_once_two_leases_in_one_claim_response_fail_closed_without_processing(
+    world: World,
+) -> None:
+    world.bridge_on("claim", Resp(200, {"leases": [world.lease(1), world.lease(2)]}))
+    world.reset()
+    report = once(world)
+    assert report.code is lcn.OnceCode.FAILED and report.selected == 0
+    assert world.router.calls() == [] and world.acks == [] and world.a1.sent == []
+
+
+def test_once_unhealthy_bridge_or_probe_refusal_never_claims(world: World) -> None:
+    world.a1.stats["quarantined"] = True
+    world.a1.leases.append(world.lease())
+    world.reset()
+    assert once(world).code is lcn.OnceCode.FAILED
+    assert set(world.a1_labels()) == {"health"} and world.router.calls() == []
+    world.evidence.legacy_disabled = False
+    world.a1.stats["quarantined"] = False
+    world.clock.advance(120)
+    world.reset()
+    assert once(world).code is lcn.OnceCode.FAILED
+    assert "claim" not in world.a1_labels() and world.router.calls() == []
+
+
+def test_once_signal_before_selection_never_claims(world: World) -> None:
+    stop = asyncio.Event()
+    stop.set()
+    world.a1.leases.append(world.lease())
+    world.reset()
+    report = once(world, stop)
+    assert report == lcn.OnceReport(lcn.OnceCode.INTERRUPTED, 0, None, None)
+    assert world.a1_labels() == [] and world.router.calls() == []
+
+
+def test_once_silent_message_ends_at_once_without_any_extra_send_or_wait(
+    world: World,
+) -> None:
+    world.a1.leases.append(
+        make_lease(env_dict("zzz", quote=None, message_id="3EB0CYCLE00000099"))
+    )
+    world.a1.leases.append(world.lease(2))
+    world.reset()
+    report = once(world)
+    assert report.selected == 1 and report.settlement is li.Settlement.SETTLED
+    assert report.receipt_state is None
+    assert report.code is lcn.OnceCode.SETTLED_NO_CONFIRMED_REPLY
+    assert world.a1.sent == [] and len(world.a1.leases) == 1
+    assert claim_limits(world) == [1]
+
+
+class _Inbound:
+    """Dublê estrito do inbound: devolve o settlement dado ou espera para sempre (timeout)."""
+
+    def __init__(self, settlement: li.Settlement | None) -> None:
+        self.settlement = settlement
+        self.calls: list[str] = []
+        self.cancelled = False
+
+    async def process_lease(self, lease: lb.A1Lease) -> li.Settlement:
+        self.calls.append(lease.envelope_id)
+        if self.settlement is None:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                self.cancelled = True
+                raise
+        return self.settlement
+
+
+class _Bridge:
+    """Bridge estrita: saúde e sondas reais; recibo da tentativa de resposta roteirizado."""
+
+    def __init__(self, real: lb.DurableBridge, receipts: list[object]) -> None:
+        self.real = real
+        self.receipts = receipts
+        self.asked: list[str] = []
+
+    async def health(self) -> lb.DurableHealth:
+        return await self.real.health()
+
+    async def claim(self, *, limit: int) -> tuple[lb.A1Lease, ...]:
+        return await self.real.claim(limit=limit)
+
+    async def receipt(self, attempt_id: str):  # noqa: ANN201
+        if not attempt_id.startswith("lic-r1-"):
+            return await self.real.receipt(attempt_id)
+        self.asked.append(attempt_id)
+        item = self.receipts.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+def receipt_in(world: World, state: lb.ReceiptState | None) -> object:
+    if state is None:
+        return None
+    return lb.SendReceipt(
+        state=state,
+        message_ids=("3EB0X",),
+        chunks_total=1,
+        updated_at="2026-11-28T12:00:01.000Z",
+    )
+
+
+ONCE_TABLE = [
+    ("confirmed_settled", li.Settlement.SETTLED, [lb.ReceiptState.CONFIRMED], "REPLY_CONFIRMED"),
+    ("none_settled", li.Settlement.SETTLED, [None], "SETTLED_NO_CONFIRMED_REPLY"),
+    ("none_transient", li.Settlement.TRANSIENT, [None], "INCOMPLETE"),
+    ("unknown_settled", li.Settlement.SETTLED, [lb.ReceiptState.DELIVERY_UNKNOWN], "INCOMPLETE"),
+    ("confirmed_transient", li.Settlement.TRANSIENT, [lb.ReceiptState.CONFIRMED], "INCOMPLETE_CONFIRMED_UNACKED"),
+    ("in_progress_then_confirmed", li.Settlement.SETTLED, [lb.ReceiptState.IN_PROGRESS, lb.ReceiptState.IN_PROGRESS, lb.ReceiptState.CONFIRMED], "REPLY_CONFIRMED"),
+    ("in_progress_then_unknown", li.Settlement.SETTLED, [lb.ReceiptState.IN_PROGRESS, lb.ReceiptState.DELIVERY_UNKNOWN], "INCOMPLETE"),
+]
+
+
+@pytest.mark.parametrize(
+    ("settlement", "states", "code"),
+    [c[1:] for c in ONCE_TABLE],
+    ids=[c[0] for c in ONCE_TABLE],
+)
+def test_once_receipt_decision_table_never_reprocesses_resends_or_claims_again(
+    world: World, settlement: li.Settlement, states: list, code: str
+) -> None:
+    world.a1.leases.extend([world.lease(1), world.lease(2)])
+    inbound = _Inbound(settlement)
+    bridge = _Bridge(world.bridge, [receipt_in(world, s) for s in states])
+    connector = world.make_connector(monotonic=mono_of(world))
+    connector._inbound = inbound  # noqa: SLF001 - dublê estrito do inbound
+    connector._bridge = bridge  # noqa: SLF001
+    world.reset()
+    report = world.run(connector.run_once(asyncio.Event()))
+    assert report.code is lcn.OnceCode[code] and report.selected == 1
+    assert len(inbound.calls) == 1 and claim_limits(world) == [1]
+    assert len(set(bridge.asked)) == 1 and not bridge.receipts
+    assert world.a1.sent == [] and world.acks == [] and len(world.a1.leases) == 1
+
+
+def test_once_receipt_exception_ends_incomplete_without_reprocessing(
+    world: World,
+) -> None:
+    world.a1.leases.append(world.lease())
+    inbound = _Inbound(li.Settlement.SETTLED)
+    bridge = _Bridge(
+        world.bridge, [lb.BridgeError(lb.BridgeFailure.TRANSIENT, "bridge_down")]
+    )
+    connector = world.make_connector(monotonic=mono_of(world))
+    connector._inbound = inbound  # noqa: SLF001
+    connector._bridge = bridge  # noqa: SLF001
+    report = world.run(connector.run_once(asyncio.Event()))
+    assert report.code is lcn.OnceCode.INCOMPLETE and len(inbound.calls) == 1
+
+
+def test_once_close_integration_fails_without_receipt_or_second_claim(
+    world: World,
+) -> None:
+    world.a1.leases.extend([world.lease(1), world.lease(2)])
+    inbound = _Inbound(li.Settlement.CLOSE_INTEGRATION)
+    bridge = _Bridge(world.bridge, [])
+    connector = world.make_connector(monotonic=mono_of(world))
+    connector._inbound = inbound  # noqa: SLF001
+    connector._bridge = bridge  # noqa: SLF001
+    report = world.run(connector.run_once(asyncio.Event()))
+    assert report.code is lcn.OnceCode.FAILED and report.selected == 1
+    assert bridge.asked == [] and claim_limits(world) == [1]
+
+
+def test_once_envelope_timeout_cancels_and_awaits_without_retry(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(lcn, "ONCE_ENVELOPE_S", 0.05)
+    world.a1.leases.extend([world.lease(1), world.lease(2)])
+    inbound = _Inbound(None)
+    bridge = _Bridge(world.bridge, [])
+    connector = world.make_connector(monotonic=mono_of(world))
+    connector._inbound = inbound  # noqa: SLF001
+    connector._bridge = bridge  # noqa: SLF001
+    report = world.run(connector.run_once(asyncio.Event()))
+    assert report.code is lcn.OnceCode.INCOMPLETE_TIMEOUT and report.selected == 1
+    assert inbound.cancelled and len(inbound.calls) == 1
+    assert claim_limits(world) == [1] and len(world.a1.leases) == 1
+    assert world.acks == [] and world.a1.sent == []
+
+
+def test_once_in_progress_polling_stops_at_the_envelope_deadline(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(lcn, "ONCE_ENVELOPE_S", 0.2)
+    world.a1.leases.append(world.lease())
+    inbound = _Inbound(li.Settlement.SETTLED)
+    bridge = _Bridge(
+        world.bridge, [receipt_in(world, lb.ReceiptState.IN_PROGRESS)] * 10_000
+    )
+
+    async def real_sleep(_seconds: float) -> None:
+        await asyncio.sleep(0.01)
+
+    connector = world.make_connector(sleep=real_sleep, monotonic=mono_of(world))
+    connector._inbound = inbound  # noqa: SLF001
+    connector._bridge = bridge  # noqa: SLF001
+    report = world.run(connector.run_once(asyncio.Event()))
+    assert report.code is lcn.OnceCode.INCOMPLETE_TIMEOUT
+    assert len(inbound.calls) == 1 and claim_limits(world) == [1]
+
+
+def test_once_source_has_no_forbidden_calls_or_debug() -> None:
+    source = MODULE.read_text(encoding="utf-8")
+    start = source.index("async def run_once")
+    block = source[start : source.index("# ----", start)]
+    for forbidden in ("print(", "TODO", "FIXME", "breakpoint(", "datetime.now", "_ack("):
+        assert forbidden not in block, forbidden
+    for forbidden in ("run_pass", "resume_captured", "deliver_one", "reconcile", "claim_due", "limit=CLAIM_LIMIT"):
+        assert forbidden not in block, forbidden

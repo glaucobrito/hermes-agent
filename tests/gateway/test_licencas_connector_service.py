@@ -1082,3 +1082,178 @@ def test_still_held_rejects_the_same_lock_inode_inside_a_recreated_state_dir(
         assert lock.still_held() is False, (
             "same lock inode, but the canonical state_dir is not the directory that was locked"
         )
+
+
+# ---------------------------------------------------------------- U10 --once (U10-ONE-SHOT-SPEC-v1)
+
+
+def _report(code: str, selected: int = 1) -> lcn.OnceReport:
+    return lcn.OnceReport(lcn.OnceCode[code], selected, None, None)
+
+
+class OnceCycle:
+    """Ciclo U9 substituído: ``run_once`` devolve o report dado, falha ou espera; ``run`` nunca deve ser chamado."""
+
+    def __init__(
+        self, report: lcn.OnceReport | None = None, error: Exception | None = None
+    ) -> None:
+        self.report = report
+        self.error = error
+        self.started = asyncio.Event()
+        self.cancelled = False
+        self.run_called = False
+
+    async def run(self, _stop: asyncio.Event) -> None:
+        self.run_called = True
+
+    async def run_once(self, stop: asyncio.Event) -> lcn.OnceReport:
+        self.started.set()
+        if self.error is not None:
+            raise self.error
+        if self.report is None:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                self.cancelled = True
+                raise
+        return self.report
+
+
+def _supervise(env: Env, cycle: OnceCycle, *, stop_first: bool = False) -> int:
+    async def go() -> int:
+        stop = asyncio.Event()
+        if stop_first:
+            stop.set()
+        with main_mod.ConsumerLock(env.state) as lock:
+            code = await main_mod._run_until_stopped(  # noqa: SLF001
+                cycle, stop, lock, once=True
+            )
+        leaked = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+        assert leaked == [], leaked
+        return code
+
+    return asyncio.run(go())
+
+
+@pytest.mark.parametrize(
+    ("code", "exit_code"),
+    [
+        ("REPLY_CONFIRMED", 0),
+        ("NO_MESSAGE", 5),
+        ("SETTLED_NO_CONFIRMED_REPLY", 6),
+        ("INCOMPLETE", 6),
+        ("INCOMPLETE_CONFIRMED_UNACKED", 6),
+        ("INCOMPLETE_TIMEOUT", 6),
+        ("INTERRUPTED", 6),
+        ("FAILED", 1),
+    ],
+)
+def test_once_report_maps_to_the_exit_code_without_the_continuous_cycle(
+    env: Env, code: str, exit_code: int
+) -> None:
+    cycle = OnceCycle(_report(code))
+    assert _supervise(env, cycle) == exit_code and not cycle.run_called
+
+
+def test_once_unexpected_exception_is_a_runtime_failure(env: Env) -> None:
+    assert _supervise(env, OnceCycle(error=RuntimeError("x"))) == main_mod.EXIT_RUNTIME
+
+
+def test_once_lock_loss_takes_precedence_over_a_success_report(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(main_mod, "LOCK_CHECK_S", 0.01)
+
+    class Racing(OnceCycle):
+        async def run_once(self, stop: asyncio.Event) -> lcn.OnceReport:
+            _swap_lock_file(env.state)
+            await asyncio.sleep(0.2)
+            return _report("REPLY_CONFIRMED")
+
+    assert _supervise(env, Racing()) == main_mod.EXIT_STATE
+
+
+def test_once_stop_during_the_envelope_cancels_after_the_grace_and_exits_incomplete(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(main_mod, "STOP_GRACE_S", 0.05)
+    cycle = OnceCycle()
+
+    async def go() -> int:
+        stop = asyncio.Event()
+        with main_mod.ConsumerLock(env.state) as lock:
+            service = asyncio.ensure_future(
+                main_mod._run_until_stopped(cycle, stop, lock, once=True)  # noqa: SLF001
+            )
+            await asyncio.wait_for(cycle.started.wait(), 5)
+            stop.set()
+            return await asyncio.wait_for(service, 5)
+
+    assert asyncio.run(go()) == main_mod.EXIT_ONCE_INCOMPLETE and cycle.cancelled
+
+
+def test_once_flag_is_in_help_defaults_false_and_is_propagated_to_the_supervisor(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert "--once" in call(env, "--help").stdout
+    seen: list[bool] = []
+
+    async def fake_serve(
+        _config: object, _uid: int, once: bool = False
+    ) -> int:
+        seen.append(once)
+        return 0
+
+    monkeypatch.setattr(main_mod, "_serve", fake_serve)
+    argv = ["--config", str(env.config), "--bridge-owner-uid", str(os.geteuid() + 1)]
+    loaded = env.load()
+    monkeypatch.setattr(main_mod.cc, "load_connector_config", lambda _p: loaded)
+    assert main_mod.main(argv) == 0 and main_mod.main([*argv, "--once"]) == 0
+    assert seen == [False, True]
+
+
+def test_once_is_forwarded_by_serve_and_run_service_to_the_supervisor(
+    env: Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[bool] = []
+
+    async def fake_service(_config: object, **kw: object) -> int:
+        seen.append(bool(kw["once"]))
+        return 0
+
+    monkeypatch.setattr(main_mod, "run_service", fake_service)
+    assert asyncio.run(main_mod._serve(env.load(), 1, once=True)) == 0  # noqa: SLF001
+    assert asyncio.run(main_mod._serve(env.load(), 1)) == 0  # noqa: SLF001
+    assert seen == [True, False]
+
+    forwarded: list[bool] = []
+
+    async def fake_supervisor(_c: object, _s: object, _l: object, once: bool = False) -> int:
+        forwarded.append(once)
+        return 0
+
+    monkeypatch.undo()
+    monkeypatch.setattr(main_mod, "_run_until_stopped", fake_supervisor)
+    config = env.load()
+    for flag in (True, False):
+        asyncio.run(
+            main_mod.run_service(
+                config, bridge_owner_uid=1, stop=asyncio.Event(), once=flag
+            )
+        )
+    assert forwarded == [True, False]
+
+
+def test_once_with_disabled_config_takes_no_lock_state_or_network(
+    tmp_path: Path,
+) -> None:
+    env = Env(tmp_path, enabled=False).write(state=False)
+    out = call(
+        env,
+        "--config",
+        str(env.config),
+        "--bridge-owner-uid",
+        str(os.geteuid() + 1),
+        "--once",
+    )
+    assert out.returncode == 0 and not env.state.exists()

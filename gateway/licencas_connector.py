@@ -51,9 +51,17 @@ JITTER_MAX: Final = 0.2
 CLAIM_LIMIT: Final = 5
 CLAIM_MAX_CALLS: Final = 10
 CHARGES_PER_PASS: Final = 10
+ONCE_WAIT_S: Final = 120.0
+ONCE_ENVELOPE_S: Final = 60.0
+ONCE_POLL_S: Final = 2.0
 PROBE_ATTEMPT_ID: Final = "lic-probe-00000000"
 _BACKOFF_MAX_EXPONENT: Final = 16
 _UTC_MICROS_FORMAT: Final = "%Y-%m-%dT%H:%M:%S.%fZ"
+
+
+def _loop_time() -> float:
+    """Relógio monotônico do laço de eventos: prazos nunca dependem do relógio de parede."""
+    return asyncio.get_running_loop().time()
 
 
 class ConnectorState(enum.Enum):
@@ -89,6 +97,29 @@ class PassReport:
     reconcile: ld.ReconcileResult | None
     facade_backoff_s: float | None
     bridge_backoff_s: float | None
+
+
+class OnceCode(enum.Enum):
+    """Resultado técnico fechado de ``run_once`` (U10-ONE-SHOT-SPEC-v1 §4)."""
+
+    REPLY_CONFIRMED = "reply_confirmed"
+    NO_MESSAGE = "no_message"
+    SETTLED_NO_CONFIRMED_REPLY = "settled_no_confirmed_reply"
+    INCOMPLETE = "incomplete"
+    INCOMPLETE_CONFIRMED_UNACKED = "incomplete_confirmed_unacked"
+    INCOMPLETE_TIMEOUT = "incomplete_timeout"
+    INTERRUPTED = "interrupted"
+    FAILED = "failed"
+
+
+@dataclass(frozen=True, slots=True)
+class OnceReport:
+    """Sem texto, token, caminho, telefone nem JID: só o código e o que foi selecionado/observado."""
+
+    code: OnceCode
+    selected: int
+    settlement: li.Settlement | None
+    receipt_state: lb.ReceiptState | None
 
 
 @dataclass(slots=True)
@@ -159,6 +190,7 @@ class LicencasConnector:
         clock: Callable[[], datetime],
         jitter: Callable[[], float],
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        monotonic: Callable[[], float] = _loop_time,
     ) -> None:
         self._inbound = li.LicencasInbound(
             client=client,
@@ -182,6 +214,7 @@ class LicencasConnector:
         self._evidence = evidence
         self._clock = clock
         self._sleep = sleep
+        self._monotonic = monotonic
         self._facade_backoff = _Backoff(*FACADE_BACKOFF_S, jitter)
         self._bridge_backoff = _Backoff(*BRIDGE_BACKOFF_S, None)
         self._state = ConnectorState.OPEN
@@ -396,6 +429,84 @@ class LicencasConnector:
                 result.next_window_at, _UTC_MICROS_FORMAT
             ).replace(tzinfo=UTC)
             self._next_charge_at = min(opens, now + WINDOW_SLEEP_CAP)
+
+    # ------------------------------------------------------------ uma interação (--once)
+
+    async def run_once(self, stop: asyncio.Event) -> OnceReport:
+        """No máximo UM lease: saúde -> ``claim(limit=1)`` -> ``process_lease`` -> recibo da SUA resposta.
+
+        Nada de passada de rotina, purge, reconciliação, retomada nem cobrança; nunca um segundo claim depois da seleção.
+        """
+        deadline = self._monotonic() + ONCE_WAIT_S
+        while True:
+            if stop.is_set():
+                return OnceReport(OnceCode.INTERRUPTED, 0, None, None)
+            remaining = deadline - self._monotonic()
+            if remaining <= 0:
+                return OnceReport(OnceCode.NO_MESSAGE, 0, None, None)
+            try:
+                async with asyncio.timeout(remaining):
+                    if await self._read_health() is None or not await self._probes_pass(
+                        self._now()
+                    ):
+                        return OnceReport(OnceCode.FAILED, 0, None, None)
+            except TimeoutError:
+                return OnceReport(OnceCode.NO_MESSAGE, 0, None, None)
+            try:
+                async with asyncio.timeout(max(deadline - self._monotonic(), 0.001)):
+                    leases = await self._bridge.claim(limit=1)
+            except (lb.BridgeError, TimeoutError) as error:
+                if isinstance(error, lb.BridgeError):
+                    self._close(_bridge_code(error))
+                return OnceReport(OnceCode.FAILED, 0, None, None)
+            if len(leases) > 1:
+                return OnceReport(OnceCode.FAILED, 0, None, None)
+            if leases:
+                return await self._once_envelope(leases[0], stop)
+            await self._pause(
+                stop, min(ONCE_POLL_S, max(deadline - self._monotonic(), 0.0))
+            )
+
+    async def _once_envelope(self, lease: lb.A1Lease, stop: asyncio.Event) -> OnceReport:
+        settlement: li.Settlement | None = None
+        try:
+            async with asyncio.timeout(ONCE_ENVELOPE_S):
+                settlement = await self._inbound.process_lease(lease)
+                if settlement is li.Settlement.CLOSE_INTEGRATION:
+                    self._close("scope_drift")
+                    return OnceReport(OnceCode.FAILED, 1, settlement, None)
+                return await self._once_receipt(lease, settlement, stop)
+        except TimeoutError:
+            return OnceReport(OnceCode.INCOMPLETE_TIMEOUT, 1, settlement, None)
+
+    async def _once_receipt(
+        self, lease: lb.A1Lease, settlement: li.Settlement, stop: asyncio.Event
+    ) -> OnceReport:
+        """Só leitura do recibo da tentativa desta mensagem; ``IN_PROGRESS`` é a única espera."""
+        attempt = li.REPLY_ATTEMPT_PREFIX + lease.envelope_id
+        settled = settlement is li.Settlement.SETTLED
+        while True:
+            try:
+                receipt = await self._bridge.receipt(attempt)
+            except lb.BridgeError:
+                return OnceReport(OnceCode.INCOMPLETE, 1, settlement, None)
+            state = None if receipt is None else receipt.state
+            if state is lb.ReceiptState.IN_PROGRESS:
+                if stop.is_set():
+                    return OnceReport(OnceCode.INCOMPLETE, 1, settlement, state)
+                await self._pause(stop, ONCE_POLL_S)
+                continue
+            if state is lb.ReceiptState.CONFIRMED:
+                code = (
+                    OnceCode.REPLY_CONFIRMED
+                    if settled
+                    else OnceCode.INCOMPLETE_CONFIRMED_UNACKED
+                )
+            elif state is None and settled:
+                code = OnceCode.SETTLED_NO_CONFIRMED_REPLY
+            else:
+                code = OnceCode.INCOMPLETE
+            return OnceReport(code, 1, settlement, state)
 
     # ------------------------------------------------------------ laço
 

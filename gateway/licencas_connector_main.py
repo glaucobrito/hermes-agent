@@ -54,6 +54,18 @@ EXIT_RUNTIME: Final = 1
 EXIT_USAGE: Final = 2
 EXIT_CONFIG: Final = 3
 EXIT_STATE: Final = 4
+EXIT_ONCE_NO_MESSAGE: Final = 5
+EXIT_ONCE_INCOMPLETE: Final = 6
+_ONCE_EXIT: Final = {
+    lcn.OnceCode.REPLY_CONFIRMED: EXIT_OK,
+    lcn.OnceCode.NO_MESSAGE: EXIT_ONCE_NO_MESSAGE,
+    lcn.OnceCode.FAILED: EXIT_RUNTIME,
+    lcn.OnceCode.SETTLED_NO_CONFIRMED_REPLY: EXIT_ONCE_INCOMPLETE,
+    lcn.OnceCode.INCOMPLETE: EXIT_ONCE_INCOMPLETE,
+    lcn.OnceCode.INCOMPLETE_CONFIRMED_UNACKED: EXIT_ONCE_INCOMPLETE,
+    lcn.OnceCode.INCOMPLETE_TIMEOUT: EXIT_ONCE_INCOMPLETE,
+    lcn.OnceCode.INTERRUPTED: EXIT_ONCE_INCOMPLETE,
+}
 _DIR_FLAGS: Final = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 
@@ -200,7 +212,11 @@ def _journal_root(state_dir: str) -> Path:
 
 
 async def run_service(
-    config: cc.ConnectorConfig, *, bridge_owner_uid: int, stop: asyncio.Event
+    config: cc.ConnectorConfig,
+    *,
+    bridge_owner_uid: int,
+    stop: asyncio.Event,
+    once: bool = False,
 ) -> int:
     """Monta as peças reais e roda o ciclo até ``stop``. Devolve o código de saída do processo."""
     if not config.enabled:
@@ -228,7 +244,7 @@ async def run_service(
                     clock=lambda: datetime.now(UTC),
                     jitter=random.random,
                 )
-                return await _run_until_stopped(connector, stop, lock)
+                return await _run_until_stopped(connector, stop, lock, once=once)
     except ConsumerStateError as error:
         logger.error("licencas_connector event=state_refused code=%s", error.code)
         return EXIT_STATE
@@ -244,9 +260,15 @@ async def _watch_lock(lock: ConsumerLock) -> None:
 
 
 async def _run_until_stopped(
-    connector: lcn.LicencasConnector, stop: asyncio.Event, lock: ConsumerLock
+    connector: lcn.LicencasConnector,
+    stop: asyncio.Event,
+    lock: ConsumerLock,
+    *,
+    once: bool = False,
 ) -> int:
-    task = asyncio.ensure_future(connector.run(stop))
+    task = asyncio.ensure_future(
+        connector.run_once(stop) if once else connector.run(stop)
+    )
     waiter = asyncio.ensure_future(stop.wait())
     watcher = asyncio.ensure_future(_watch_lock(lock))
     try:
@@ -268,6 +290,8 @@ async def _run_until_stopped(
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
             return EXIT_STATE
+        if once:
+            return await _once_exit(task)
         if not stop.is_set():
             # O ciclo só termina com ``stop``; terminar antes é falha de runtime (a exceção vai ao log pelo tipo).
             error = task.exception() if task.done() else None
@@ -288,6 +312,27 @@ async def _run_until_stopped(
         if not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+
+
+async def _once_exit(task: asyncio.Future[lcn.OnceReport]) -> int:
+    """Colhe o report do modo once (cancelando o que ainda corre depois da graça); só o código vai ao log."""
+    if not task.done():
+        task.cancel()
+    outcome = (await asyncio.gather(task, return_exceptions=True))[0]
+    if isinstance(outcome, lcn.OnceReport):
+        logger.info(
+            "licencas_connector event=once_report code=%s selected=%d",
+            outcome.code.value,
+            outcome.selected,
+        )
+        return _ONCE_EXIT[outcome.code]
+    if isinstance(outcome, asyncio.CancelledError):
+        logger.warning("licencas_connector event=once_report code=cancelled selected=1")
+        return EXIT_ONCE_INCOMPLETE
+    logger.error(
+        "licencas_connector event=once_failed code=%s", type(outcome).__name__
+    )
+    return EXIT_RUNTIME
 
 
 class _Parser(argparse.ArgumentParser):
@@ -312,16 +357,25 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         help="UID dono esperado da bridge (vem da unit root-owned; diferente do UID do consumidor)",
     )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="técnico: UMA interação (no máximo um envelope) e sai; sem cobrança, reconciliação nem retomada",
+    )
     return parser
 
 
-async def _serve(config: cc.ConnectorConfig, bridge_owner_uid: int) -> int:
+async def _serve(
+    config: cc.ConnectorConfig, bridge_owner_uid: int, once: bool = False
+) -> int:
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
     for signum in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(signum, stop.set)
     try:
-        return await run_service(config, bridge_owner_uid=bridge_owner_uid, stop=stop)
+        return await run_service(
+            config, bridge_owner_uid=bridge_owner_uid, stop=stop, once=once
+        )
     finally:
         for signum in (signal.SIGTERM, signal.SIGINT):
             loop.remove_signal_handler(signum)
@@ -350,7 +404,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not config.enabled:
         logger.info("licencas_connector event=disabled code=none")
         return EXIT_OK
-    return asyncio.run(_serve(config, args.bridge_owner_uid))
+    return asyncio.run(_serve(config, args.bridge_owner_uid, args.once))
 
 
 if __name__ == "__main__":
