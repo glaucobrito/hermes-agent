@@ -38,6 +38,7 @@ import qrcode from 'qrcode-terminal';
 import { matchesAllowedUser, parseAllowedUsers } from './allowlist.js';
 import {
   createDurableTransport, getContextInfo, getMessageContent, installDurableRoutes, parseDurableConfig, routeUpsertBatch,
+  scopeEvidenceFor,
 } from './durable-inbox.js';
 
 // Parse CLI args
@@ -93,8 +94,12 @@ function formatOutgoingMessage(message) {
   // In bot mode, messages come from a different number so the prefix is
   // redundant — the sender identity is already clear.  Only prepend in
   // self-chat mode where bot and user share the same number.
-  if (WHATSAPP_MODE !== 'self-chat') return message;
-  return REPLY_PREFIX ? `${REPLY_PREFIX}${message}` : message;
+  return `${effectiveReplyPrefix()}${message}`;
+}
+
+// The prefix actually prepended to outgoing text: none in bot mode, REPLY_PREFIX in self-chat mode.
+function effectiveReplyPrefix() {
+  return WHATSAPP_MODE === 'self-chat' ? REPLY_PREFIX : '';
 }
 
 function splitLongMessage(message, maxLength = MAX_MESSAGE_LENGTH) {
@@ -164,6 +169,9 @@ const MAX_RECENT_IDS = 50;
 
 let sock = null;
 let connectionState = 'disconnected';
+// #atende:SPEC-LICENCAS-U10/A09 — bumped on every socket replacement and every disconnect, so scope evidence
+// from a previous connection can never be mistaken for the current one.
+let connectionEpoch = 0;
 
 // #atende:SPEC-licencas-acompanhamento/REQ-R4 REQ-R8 — opt-in durable group transport.
 // Absent WHATSAPP_DURABLE_GROUP_IDS => null (legacy behaviour). Invalid config,
@@ -179,6 +187,12 @@ try {
       isConnected: () => !!sock && connectionState === 'connected',
       prepareChunks: (message) => splitLongMessage(formatOutgoingMessage(message)),
       getAccountJid: () => sock?.user?.id,
+      // Read-only facts for /edit scope evidence; the prefix is the one formatOutgoingMessage really applies.
+      getScopeContext: () => ({
+        connectionEpoch,
+        mode: WHATSAPP_MODE, // raw: an invalid mode cannot be encoded, so it yields no evidence
+        effectivePrefix: effectiveReplyPrefix(),
+      }),
       betweenChunks: () => sleep(CHUNK_DELAY_MS),
       onSent: trackSentMessageId,
     });
@@ -225,6 +239,7 @@ async function startSocket() {
   // The socket these listeners belong to. A reconnect replaces the global `sock` while a handler may
   // still be awaiting, so a batch's account is read from its emitter, never from the global.
   const emitter = sock;
+  connectionEpoch += 1;
 
   sock.ev.on('creds.update', () => { saveCreds(); lidToPhone = buildLidMap(); });
 
@@ -240,6 +255,7 @@ async function startSocket() {
     if (connection === 'close') {
       const reason = new Boom(lastDisconnect?.error)?.output?.statusCode;
       connectionState = 'disconnected';
+      connectionEpoch += 1;
 
       if (reason === DisconnectReason.loggedOut) {
         console.log('❌ Logged out. Delete session and restart to re-authenticate.');
@@ -519,7 +535,7 @@ app.use((req, res, next) => {
 // same Express paths, so every path variant Express accepts (case, trailing slash) hits
 // the guard first: /send + attempt_id => ledger; legacy /send, /edit, /send-media to a
 // configured group => 403; everything else falls through to the handlers below unchanged.
-installDurableRoutes(app, durable);
+installDurableRoutes(app, durable, undefined, scopeEvidenceFor);
 
 // Poll for new messages (long-poll style)
 app.get('/messages', (req, res) => {

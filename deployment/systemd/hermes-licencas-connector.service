@@ -1,0 +1,44 @@
+# SPEC-LICENCAS-U10/A10 — TEMPLATE de unit do conector isolado de Licenças. NÃO INSTALADO, NÃO ATIVADO.
+#
+# Instalar exige autorização explícita (BDD docs/plans/licencas-connector-deployment-bdd.md §11.8): UID dedicado
+# sem login/sudo/caps, release root-owned somente leitura FORA de /root, config pública root-owned, credenciais
+# provisionadas, manifesto/barreiras e A1 reais. Os caminhos abaixo são de template; nenhum ID/URL de produção.
+# @BRIDGE_OWNER_UID@ = UID dono da bridge WhatsApp (diferente do UID do conector); preencher só na instalação.
+#
+# Não há BindsTo/Requires/PartOf/Conflicts ligando esta unit à bridge ou ao gateway: parar o conector nunca
+# encerra a bridge. Sem PrivateNetwork (a bridge está em loopback). Sem ProcSubset=pid: o verificador de origem
+# lê /proc/net/tcp{,6}; sem essa visibilidade o conector falha fechado.
+
+[Unit]
+Description=Hermes Licencas connector (isolated consumer, no model, no profile)
+After=network.target
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=hermes-licencas
+Group=hermes-licencas
+WorkingDirectory=/opt/hermes-licencas/release
+Environment=PYTHONPATH=/opt/hermes-licencas/release
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONNOUSERSITE=1
+ExecStart=/opt/hermes-licencas/release/venv/bin/python -m gateway.licencas_connector_main --config /etc/hermes-licencas/connector.json --bridge-owner-uid @BRIDGE_OWNER_UID@
+
+# Segredos só por credencial do systemd (CREDENTIALS_DIRECTORY); nunca em Environment/argv/log.
+LoadCredential=licencas-capability:/etc/hermes-licencas/credentials/licencas-capability
+LoadCredential=licencas-hmac-key-b64:/etc/hermes-licencas/credentials/licencas-hmac-key-b64
+StateDirectory=hermes-licencas
+StateDirectoryMode=0700
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+UMask=0077
+CapabilityBoundingSet=
+PrivateTmp=yes
+
+Restart=on-failure
+RestartSec=5s
+KillSignal=SIGTERM
+TimeoutStopSec=30s

@@ -11,10 +11,10 @@
  * the bridge injects the Baileys send function.
  */
 import { spawnSync } from 'node:child_process';
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import {
   chmodSync, closeSync, constants as fsConstants, existsSync, fchmodSync, fstatSync, fsyncSync, lstatSync, mkdirSync,
-  openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeSync,
+  openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeSync,
 } from 'node:fs';
 import path from 'node:path';
 
@@ -375,6 +375,13 @@ function acquireOwnership(spoolDir, fsync, flockBin) {
   }
 }
 
+/** sha256 of the compact JSON ["spool.v1", realpath, dev, ino] of the opened spool directory. */
+function computeSpoolId(spoolDir) {
+  const real = realpathSync(spoolDir);
+  const st = statSync(real);
+  return sha256Hex(JSON.stringify(['spool.v1', real, st.dev, st.ino]));
+}
+
 function writeJsonAtomic(dir, tmpDir, name, value, fsync) {
   const tmpPath = path.join(tmpDir, `${name}.${randomBytes(8).toString('hex')}.tmp`);
   const data = Buffer.from(JSON.stringify(value), 'utf8');
@@ -514,6 +521,10 @@ export function createDurableTransport(config, deps) {
   let legacyInboxAccounts = null; // unbound pre-binding spool: the one account its inbox proves
   let closed = false;
   let lockFd = null;
+  // #atende:SPEC-LICENCAS-U10/A09 identity of this process and of the real ownership acquisition (scope evidence).
+  const bridgeInstance = randomUUID();
+  let ownerEpoch = null;
+  let spoolId = null;
   let maintenanceTimer = null;
   const unavailableReply = () => {
     if (closed) return reply(503, { error: 'durable_closed' });
@@ -634,7 +645,9 @@ export function createDurableTransport(config, deps) {
     // parent fsync, and covers ancestors created before startup (e.g. shared with the session dir).
     syncRealAncestors(config.spoolDir, fsync);
     lockFd = acquireOwnership(config.spoolDir, fsync, flockBin);
+    ownerEpoch = randomUUID();
     try {
+      spoolId = computeSpoolId(config.spoolDir);
       for (const dir of Object.values(dirs)) {
         provisionDir(dir, fsync);
         syncDir(dir, fsync);
@@ -1064,8 +1077,46 @@ export function createDurableTransport(config, deps) {
     return out;
   }
 
+  /** The held lock fd is still the file at <spool>/owner.lock (same dev/ino, still linked) and the transport is open. */
+  function ownershipHeld() {
+    if (closed || lockFd === null) return false;
+    try {
+      const held = fstatSync(lockFd);
+      const onDisk = lstatSync(path.join(config.spoolDir, LOCK_FILE));
+      return held.nlink === 1 && onDisk.isFile() && onDisk.dev === held.dev && onDisk.ino === held.ino;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * #atende:SPEC-LICENCAS-U10/A07 SPEC-LICENCAS-U10/A09 — read-only facts for the /edit scope evidence. Not accountGate:
+   * it never binds, claims, acks, persists or sends. null = no evidence (not a durable group, or no scope context).
+   */
+  function scopeSnapshot(groupJid) {
+    if (!isDurableGroup(groupJid) || typeof deps.getScopeContext !== 'function') return null;
+    const ctx = deps.getScopeContext();
+    if (!ctx || spoolId === null || ownerEpoch === null) return null;
+    const durableBinding = binding?.durable === true;
+    return Object.freeze({
+      bridge_instance: bridgeInstance,
+      connection_epoch: ctx.connectionEpoch,
+      owner_epoch: ownerEpoch,
+      spool_id: spoolId,
+      group_jid: groupJid,
+      group_count: groups.size,
+      connected: deps.isConnected() === true,
+      ownership_held: ownershipHeld(),
+      binding_durable: durableBinding,
+      account_jid: liveAccount(),
+      binding_id: durableBinding ? binding.id : null,
+      mode: ctx.mode,
+      effective_prefix: ctx.effectivePrefix,
+    });
+  }
+
   startup();
-  return Object.freeze({ isDurableGroup, ingest, claim, ack, send, receipt, stats, close });
+  return Object.freeze({ isDurableGroup, ingest, claim, ack, send, receipt, stats, scopeSnapshot, close });
 }
 
 // ------------------------------------------------- emitting socket identity (messages.upsert)
@@ -1108,6 +1159,79 @@ export function routeUpsertBatch(transport, emitter, messages, report) {
     report(result);
   }
   return legacy;
+}
+
+// ------------------------------------------------- /edit scope evidence (U10)
+
+const EVIDENCE_SCHEMA = 'hermes.whatsapp.scope-evidence.v1';
+const EVIDENCE_HEADER = 'x-hermes-scope-evidence';
+const CHALLENGE_HEADER = 'x-hermes-scope-challenge';
+const MAX_EVIDENCE_HEADER_BYTES = 4096;
+const MAX_EVIDENCE_PREFIX_BYTES = 512;
+const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
+const EVIDENCE_MODES = new Set(['bot', 'self-chat']);
+
+/**
+ * Closed evidence object -> header value: base64url (no padding) of compact UTF-8 JSON, key order fixed. Throws on
+ * anything outside the contract, so a malformed fact can never be attested.
+ */
+export function encodeScopeEvidence(evidence) {
+  const e = evidence ?? {};
+  const isHex64 = (v) => matches(HEX64_RE, v);
+  const isEpoch = (v) => Number.isSafeInteger(v) && v >= 0;
+  const isBool = (v) => typeof v === 'boolean';
+  const ok = e.schema === EVIDENCE_SCHEMA && isHex64(e.challenge) && typeof e.endpoint === 'string'
+    && typeof e.bridge_instance === 'string' && isEpoch(e.connection_epoch) && typeof e.owner_epoch === 'string'
+    && isHex64(e.spool_id) && typeof e.group_jid === 'string' && isEpoch(e.group_count)
+    && isBool(e.connected) && isBool(e.ownership_held) && isBool(e.binding_durable)
+    && (e.account_jid === null || typeof e.account_jid === 'string') && (e.binding_id === null || isHex64(e.binding_id))
+    && EVIDENCE_MODES.has(e.mode) && typeof e.effective_prefix === 'string'
+    && Buffer.byteLength(e.effective_prefix, 'utf8') <= MAX_EVIDENCE_PREFIX_BYTES;
+  if (!ok) throw new TypeError('scope evidence outside the closed contract');
+  const json = JSON.stringify({
+    schema: e.schema, challenge: e.challenge, endpoint: e.endpoint, bridge_instance: e.bridge_instance,
+    connection_epoch: e.connection_epoch, owner_epoch: e.owner_epoch, spool_id: e.spool_id, group_jid: e.group_jid,
+    group_count: e.group_count, connected: e.connected, ownership_held: e.ownership_held, binding_durable: e.binding_durable,
+    account_jid: e.account_jid, binding_id: e.binding_id, mode: e.mode, effective_prefix: e.effective_prefix,
+  });
+  const header = Buffer.from(json, 'utf8').toString('base64url');
+  if (header.length > MAX_EVIDENCE_HEADER_BYTES) throw new TypeError('scope evidence exceeds the header limit');
+  return header;
+}
+
+/** Numeric loopback endpoint from the accepted socket itself (never the Host header); null if not loopback. */
+function loopbackEndpoint(socket) {
+  const port = socket?.localPort;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  const address = socket?.localAddress;
+  if (address === '127.0.0.1' || address === '::ffff:127.0.0.1') return `127.0.0.1:${port}`;
+  if (address === '::1') return `[::1]:${port}`;
+  return null;
+}
+
+/**
+ * Default installDurableRoutes callback: (req, snapshot) -> evidence header value, or null for "no evidence".
+ * The challenge is echoed from the request; the endpoint comes from the accepted socket.
+ */
+export function scopeEvidenceFor(req, snapshot) {
+  const challenge = req?.headers?.[CHALLENGE_HEADER];
+  const endpoint = loopbackEndpoint(req?.socket);
+  if (!snapshot || !endpoint || !matches(HEX64_RE, challenge)) return null;
+  try {
+    return encodeScopeEvidence({ schema: EVIDENCE_SCHEMA, challenge, endpoint, ...snapshot });
+  } catch {
+    return null;
+  }
+}
+
+/** Strict probe: POST /edit with exactly {chatId: <configured group, as written>} and one valid challenge header. */
+function strictProbeGroup(transport, route, req) {
+  if (route !== '/edit' || !transport) return null;
+  const body = req.body;
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) return null;
+  const keys = Object.keys(body);
+  if (keys.length !== 1 || keys[0] !== 'chatId' || !transport.isDurableGroup(body.chatId)) return null;
+  return matches(HEX64_RE, req.headers?.[CHALLENGE_HEADER]) ? body.chatId : null;
 }
 
 const defaultHttpLog = (entry) => console.error(JSON.stringify(entry));
@@ -1171,16 +1295,37 @@ export async function routeDurableRequest(transport, { method, path: urlPath, bo
 }
 
 /**
+ * U10: on the guard's exact /edit refusal of a strict probe, add the evidence header the optional callback yields.
+ * Callback failure, null or a value outside the header contract leaves the plain 403 (no positive evidence).
+ */
+function attachScopeEvidence(res, req, transport, route, result, scopeEvidence) {
+  if (typeof scopeEvidence !== 'function' || result.status !== 403
+    || result.body?.error !== 'legacy_route_disabled_for_durable_group' || result.body?.route !== '/edit') return;
+  const groupJid = strictProbeGroup(transport, route, req);
+  if (groupJid === null) return;
+  let header = null;
+  try {
+    header = scopeEvidence(req, transport.scopeSnapshot?.(groupJid) ?? null);
+  } catch {
+    return;
+  }
+  if (typeof header !== 'string' || header.length > MAX_EVIDENCE_HEADER_BYTES || !matches(BASE64URL_RE, header)) return;
+  res.setHeader(EVIDENCE_HEADER, header);
+  res.setHeader('Cache-Control', 'no-store');
+}
+
+/**
  * Wire the durable routes into the bridge's Express app. MUST run before the legacy
  * handlers are registered: each guard uses the SAME path string on the same router,
  * so Express's own matcher (case-insensitive, optional trailing slash) sends every
  * variant that would reach a legacy handler through its guard first.
  */
-export function installDurableRoutes(app, transport, log = defaultHttpLog) {
+export function installDurableRoutes(app, transport, log = defaultHttpLog, scopeEvidence = undefined) {
   const handler = (route) => async (req, res, next) => {
     try {
       const result = await routeDurableRequest(transport, { method: req.method, path: req.path, body: req.body, route }, log);
       if (!result) return next();
+      attachScopeEvidence(res, req, transport, route, result, scopeEvidence);
       return res.status(result.status).json(result.body);
     } catch (err) {
       return next(err);

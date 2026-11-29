@@ -28,6 +28,8 @@ const { DurableConfigError, createDurableTransport, parseDurableConfig, routeDur
 const { DurableOwnershipError, LEGACY_MESSAGE_ROUTES, installDurableRoutes } = durableModule;
 // Added in a1-p1-emitter (same reason).
 const { captureInboundOrigin, routeUpsertBatch } = durableModule;
+// Added in U10 (scope evidence); read through the namespace so a missing export fails only its own tests.
+const { encodeScopeEvidence, scopeEvidenceFor } = durableModule;
 const MODULE_URL = new URL('./durable-inbox.js', import.meta.url).href;
 const BRIDGE_PATH = fileURLToPath(new URL('./bridge.js', import.meta.url));
 
@@ -1694,4 +1696,226 @@ test('emitter origin (P1): ingest accepts only a frozen origin captured from a s
   sock.user = { id: ACCOUNT_B_RAW }; // a snapshot: later changes of the socket do not move the origin
   assert.equal(origin.account, BOT_CANONICAL);
   assert.equal(transport.ingest(origin, baileysMsg()).status, 'persisted');
+});
+
+// ---------------------------------------------------------------- U10 scope evidence (read-only snapshot + /edit probe)
+// #atende:SPEC-LICENCAS-U10/A07 SPEC-LICENCAS-U10/A08 SPEC-LICENCAS-U10/A09
+const UUID4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const CHALLENGE = 'ab'.repeat(32);
+const scopeContext = (over = {}) => () => ({ connectionEpoch: 3, mode: 'bot', effectivePrefix: '', ...over });
+const accountKeyOf = (account) => createHash('sha256').update(JSON.stringify(['account.v1', account])).digest('hex');
+
+function decodeEvidence(header) {
+  assert.match(header, /^[A-Za-z0-9_-]+$/);
+  assert.ok(Buffer.byteLength(header) <= 4096);
+  const raw = Buffer.from(header, 'base64url');
+  assert.equal(raw.toString('base64url'), header, 'canonical base64url');
+  return JSON.parse(raw.toString('utf8'));
+}
+
+// Minimal Express-shaped app on node:http (express is not installed here): same install surface as bridge.js.
+async function shimApp(t, install) {
+  const routes = [];
+  const app = {
+    post: (route, handler) => routes.push({ method: 'POST', routes: [route], handler }),
+    all: (list, handler) => routes.push({ method: '*', routes: list, handler }),
+  };
+  install(app);
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const raw = Buffer.concat(chunks).toString('utf8');
+    req.body = raw ? JSON.parse(raw) : {};
+    req.path = new URL(req.url, 'http://127.0.0.1').pathname;
+    res.status = (code) => { res.statusCode = code; return res; };
+    res.json = (body) => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(body)); };
+    const match = routes.find((r) => (r.method === '*' || r.method === req.method)
+      && r.routes.some((p) => (p.endsWith('/*') ? req.path.startsWith(p.slice(0, -1)) : req.path === p)));
+    if (!match) { res.statusCode = 418; res.end('{"legacy_fallthrough":true}'); return; }
+    await match.handler(req, res, () => { res.statusCode = 418; res.end('{"legacy_fallthrough":true}'); });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => { server.closeAllConnections(); server.close(resolve); }));
+  return { port: server.address().port };
+}
+
+async function probe(port, { body = { chatId: GROUP_A }, headers = {} } = {}) {
+  const res = await fetch(`http://127.0.0.1:${port}/edit`, {
+    method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body),
+  });
+  return { status: res.status, body: await res.json().catch(() => null), headers: res.headers };
+}
+
+test('scopeSnapshot: read-only, closed shape; no binding/claim/ack/persistence from reading it; foreign group => null', (t) => {
+  const spool = tmpSpool(t);
+  const { transport } = makeTransport(spool, { getScopeContext: scopeContext() });
+  const before = spoolSnapshot(spool);
+  const snap = transport.scopeSnapshot(GROUP_A);
+  assert.deepEqual(Object.keys(snap).sort(), [
+    'account_jid', 'binding_durable', 'binding_id', 'bridge_instance', 'connected', 'connection_epoch', 'effective_prefix',
+    'group_count', 'group_jid', 'mode', 'owner_epoch', 'ownership_held', 'spool_id',
+  ]);
+  assert.match(snap.bridge_instance, UUID4);
+  assert.match(snap.owner_epoch, UUID4);
+  assert.match(snap.spool_id, HEX64);
+  assert.deepEqual([snap.group_jid, snap.group_count, snap.connected, snap.ownership_held], [GROUP_A, 2, true, true]);
+  assert.deepEqual([snap.binding_durable, snap.binding_id], [false, null], 'unbound spool: snapshot never binds');
+  assert.equal(snap.account_jid, BOT_CANONICAL);
+  assert.deepEqual([snap.connection_epoch, snap.mode, snap.effective_prefix], [3, 'bot', '']);
+  assert.deepEqual(spoolSnapshot(spool), before);
+  assert.equal(readdirSync(path.join(spool, 'account')).length, 0);
+  assert.equal(transport.scopeSnapshot(GROUP_UNLISTED), null);
+  assert.equal(transport.scopeSnapshot(DM_JID), null);
+});
+
+test('scopeSnapshot: binding_durable/binding_id only after the durable binding; provisional binding is not durable', (t) => {
+  const spool = tmpSpool(t);
+  const failing = { on: false };
+  const fsync = (fd) => { if (failing.on) throw Object.assign(new Error('EIO injected'), { code: 'EIO' }); fsyncSync(fd); };
+  const { transport } = makeTransport(spool, { getScopeContext: scopeContext(), fsync });
+  failing.on = true;
+  transport.ingest(BOT_ORIGIN, baileysMsg({ id: '3EB0SNAP0000000001' }));
+  const provisional = transport.scopeSnapshot(GROUP_A);
+  assert.deepEqual([provisional.binding_durable, provisional.binding_id], [false, null]);
+  failing.on = false;
+  transport.claim({});
+  const durable = transport.scopeSnapshot(GROUP_A);
+  assert.equal(durable.binding_durable, true);
+  assert.equal(durable.binding_id, accountKeyOf(BOT_CANONICAL));
+});
+
+test('scopeSnapshot: owner/instance identity: new owner_epoch + bridge_instance per start, spool_id stable; ownership_held false after close or lock inode replacement', (t) => {
+  const spool = tmpSpool(t);
+  const first = makeTransport(spool, { getScopeContext: scopeContext() }).transport;
+  const a = first.scopeSnapshot(GROUP_A);
+  const second = makeTransport(spool, { getScopeContext: scopeContext() }).transport; // closes the first owner
+  const b = second.scopeSnapshot(GROUP_A);
+  assert.equal(first.scopeSnapshot(GROUP_A).ownership_held, false, 'closed transport holds no ownership');
+  assert.notEqual(a.owner_epoch, b.owner_epoch);
+  assert.notEqual(a.bridge_instance, b.bridge_instance);
+  assert.equal(a.spool_id, b.spool_id);
+  assert.equal(b.ownership_held, true);
+  const lock = path.join(spool, 'owner.lock');
+  rmSync(lock);
+  writeFileSync(lock, '', { mode: 0o600 });
+  assert.equal(second.scopeSnapshot(GROUP_A).ownership_held, false, 'lock path no longer the held inode');
+  const otherSpool = tmpSpool(t);
+  assert.notEqual(makeTransport(otherSpool, { getScopeContext: scopeContext() }).transport.scopeSnapshot(GROUP_A).spool_id, a.spool_id);
+});
+
+test('scopeSnapshot: connection, account, mode and effective prefix are read live; without a scope context there is no snapshot', (t) => {
+  const spool = tmpSpool(t);
+  const provider = fakeProvider();
+  const ctx = { connectionEpoch: 1, mode: 'self-chat', effectivePrefix: '⚕ prefix\n' };
+  const { transport } = makeTransport(spool, { provider, getScopeContext: () => ctx });
+  assert.deepEqual([transport.scopeSnapshot(GROUP_A).mode, transport.scopeSnapshot(GROUP_A).effective_prefix], ['self-chat', '⚕ prefix\n']);
+  provider.connected = false;
+  ctx.connectionEpoch = 2;
+  const snap = transport.scopeSnapshot(GROUP_A);
+  assert.deepEqual([snap.connected, snap.connection_epoch], [false, 2]);
+  const bare = makeTransport(tmpSpool(t)).transport;
+  assert.equal(bare.scopeSnapshot(GROUP_A), null, 'no scope context => no evidence (never a guessed default)');
+});
+
+test('encodeScopeEvidence: compact canonical base64url JSON in the closed key order; oversize prefix/payload refused', () => {
+  const base = {
+    schema: 'hermes.whatsapp.scope-evidence.v1', challenge: CHALLENGE, endpoint: '127.0.0.1:9', bridge_instance: '11111111-1111-4111-8111-111111111111',
+    connection_epoch: 0, owner_epoch: '22222222-2222-4222-8222-222222222222', spool_id: 'c'.repeat(64), group_jid: GROUP_A, group_count: 1,
+    connected: true, ownership_held: true, binding_durable: true, account_jid: BOT_CANONICAL, binding_id: 'd'.repeat(64), mode: 'bot', effective_prefix: '',
+  };
+  const header = encodeScopeEvidence(base);
+  assert.deepEqual(decodeEvidence(header), base);
+  assert.equal(Buffer.from(header, 'base64url').toString('utf8'), JSON.stringify(base));
+  assert.throws(() => encodeScopeEvidence({ ...base, effective_prefix: 'x'.repeat(513) }));
+  assert.throws(() => encodeScopeEvidence({ ...base, group_jid: 'g'.repeat(4000) }));
+});
+
+test('/edit probe (real HTTP): strict probe gets 403 legacy refusal + evidence + no-store; evidence is derived from the socket, not Host', async (t) => {
+  const spool = tmpSpool(t);
+  const { transport, provider } = makeTransport(spool, { getScopeContext: scopeContext() });
+  const { port } = await shimApp(t, (app) => installDurableRoutes(app, transport, () => {}, scopeEvidenceFor));
+  const before = spoolSnapshot(spool);
+  const r = await probe(port, { headers: { 'x-hermes-scope-challenge': CHALLENGE, host: 'evil.example:1' } });
+  assert.deepEqual([r.status, r.body], [403, { error: 'legacy_route_disabled_for_durable_group', route: '/edit' }]);
+  assert.equal(r.headers.get('cache-control'), 'no-store');
+  const ev = decodeEvidence(r.headers.get('x-hermes-scope-evidence'));
+  assert.equal(ev.schema, 'hermes.whatsapp.scope-evidence.v1');
+  assert.equal(ev.challenge, CHALLENGE);
+  assert.equal(ev.endpoint, `127.0.0.1:${port}`);
+  assert.deepEqual([ev.group_jid, ev.group_count, ev.connected, ev.ownership_held, ev.binding_durable], [GROUP_A, 2, true, true, false]);
+  assert.deepEqual([ev.account_jid, ev.binding_id, ev.mode, ev.effective_prefix, ev.connection_epoch], [BOT_CANONICAL, null, 'bot', '', 3]);
+  assert.equal(provider.calls.length, 0);
+  assert.deepEqual(spoolSnapshot(spool), before, 'probe has no spool effect and creates no binding');
+  const second = await probe(port, { headers: { 'x-hermes-scope-challenge': 'cd'.repeat(32) } });
+  assert.equal(decodeEvidence(second.headers.get('x-hermes-scope-evidence')).challenge, 'cd'.repeat(32));
+});
+
+test('/edit probe (real HTTP): anything but the strict probe gets the legacy 403 WITHOUT evidence; foreign group falls through', async (t) => {
+  const spool = tmpSpool(t);
+  const { transport } = makeTransport(spool, { getScopeContext: scopeContext() });
+  let calls = 0;
+  const { port } = await shimApp(t, (app) => installDurableRoutes(app, transport, () => {}, (req, snap) => { calls += 1; return scopeEvidenceFor(req, snap); }));
+  const ok = { 'x-hermes-scope-challenge': CHALLENGE };
+  const cases = [
+    ['no challenge', { headers: {} }],
+    ['uppercase challenge', { headers: { 'x-hermes-scope-challenge': CHALLENGE.toUpperCase() } }],
+    ['short challenge', { headers: { 'x-hermes-scope-challenge': 'ab'.repeat(31) } }],
+    ['duplicate challenge', { headers: { 'x-hermes-scope-challenge': `${CHALLENGE}, ${CHALLENGE}` } }],
+    ['extra key messageId', { body: { chatId: GROUP_A, messageId: '3EB0OLD0001' }, headers: ok }],
+    ['extra key message', { body: { chatId: GROUP_A, message: 'x' }, headers: ok }],
+    ['non-canonical chatId', { body: { chatId: ` ${GROUP_A} ` }, headers: ok }],
+    ['uppercase chatId', { body: { chatId: GROUP_A.toUpperCase() }, headers: ok }],
+  ];
+  for (const [name, args] of cases) {
+    const r = await probe(port, args);
+    assert.equal(r.status, 403, name);
+    assert.equal(r.body.error, 'legacy_route_disabled_for_durable_group', name);
+    assert.equal(r.headers.get('x-hermes-scope-evidence'), null, name);
+    assert.equal(r.headers.get('cache-control'), null, name);
+  }
+  const attempt = await probe(port, { body: { chatId: GROUP_A, attempt_id: 'attempt-probe-0001' }, headers: ok });
+  assert.deepEqual([attempt.status, attempt.body.error], [400, 'attempt_id_not_supported']);
+  assert.equal(attempt.headers.get('x-hermes-scope-evidence'), null);
+  assert.equal(calls, 0, 'callback never runs for a non-strict probe');
+  const foreign = await probe(port, { body: { chatId: GROUP_UNLISTED }, headers: ok });
+  assert.equal(foreign.status, 418, 'guard did not refuse => legacy handler; no evidence');
+  assert.equal(foreign.headers.get('x-hermes-scope-evidence'), null);
+});
+
+test('/edit probe (real HTTP): callback failure, absence or null => 403 without positive evidence; existing 3-arg install is unchanged', async (t) => {
+  const spool = tmpSpool(t);
+  const { transport } = makeTransport(spool, { getScopeContext: scopeContext() });
+  const headers = { 'x-hermes-scope-challenge': CHALLENGE };
+  for (const cb of [() => { throw new Error('boom'); }, () => null, () => 'not base64url!!', () => 'A'.repeat(4097), undefined]) {
+    const { port } = await shimApp(t, (app) => installDurableRoutes(app, transport, () => {}, cb));
+    const r = await probe(port, { headers });
+    assert.deepEqual([r.status, r.body.route], [403, '/edit'], String(cb));
+    assert.equal(r.headers.get('x-hermes-scope-evidence'), null, String(cb));
+  }
+  const { port } = await shimApp(t, (app) => installDurableRoutes(app, transport, () => {}));
+  assert.equal((await probe(port, { headers })).headers.get('x-hermes-scope-evidence'), null);
+});
+
+test('/edit probe: a spool without scope context (no snapshot) never yields evidence; loopback-only endpoint', async (t) => {
+  const { transport } = makeTransport(tmpSpool(t));
+  const { port } = await shimApp(t, (app) => installDurableRoutes(app, transport, () => {}, scopeEvidenceFor));
+  const r = await probe(port, { headers: { 'x-hermes-scope-challenge': CHALLENGE } });
+  assert.equal(r.status, 403);
+  assert.equal(r.headers.get('x-hermes-scope-evidence'), null);
+  const snap = makeTransport(tmpSpool(t), { getScopeContext: scopeContext() }).transport.scopeSnapshot(GROUP_A);
+  const fakeReq = (addr, port2) => ({ headers: { 'x-hermes-scope-challenge': CHALLENGE }, socket: { localAddress: addr, localPort: port2 } });
+  assert.equal(scopeEvidenceFor(fakeReq('10.0.0.5', 80), snap), null, 'non-loopback endpoint is never attested');
+  assert.equal(scopeEvidenceFor(fakeReq('127.0.0.1', 0), snap), null);
+  assert.equal(decodeEvidence(scopeEvidenceFor(fakeReq('::ffff:127.0.0.1', 8081), snap)).endpoint, '127.0.0.1:8081');
+  assert.equal(decodeEvidence(scopeEvidenceFor(fakeReq('::1', 8081), snap)).endpoint, '[::1]:8081');
+});
+
+test('bridge.js wiring (U10): scope context shares the producer prefix constants; evidence callback and connection epoch are wired', () => {
+  const src = readFileSync(BRIDGE_PATH, 'utf8');
+  assert.match(src, /installDurableRoutes\(app, durable, undefined, scopeEvidenceFor\)/);
+  assert.match(src, /getScopeContext:/);
+  assert.match(src, /effectiveReplyPrefix\(\)/);
+  const fmt = src.slice(src.indexOf('function formatOutgoingMessage'), src.indexOf('function splitLongMessage'));
+  assert.match(fmt, /effectiveReplyPrefix\(\)/, 'prefix applied to outgoing text and attested prefix come from one function');
+  assert.match(src, /connectionEpoch \+= 1/);
 });
