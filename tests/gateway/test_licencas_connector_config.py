@@ -11,9 +11,12 @@ from __future__ import annotations
 
 import base64
 import copy
+import errno
 import json
 import os
 import socket
+import stat
+import struct
 import subprocess
 import sys
 import traceback
@@ -555,3 +558,120 @@ def test_platform_without_nofollow_is_refused(
 ) -> None:
     monkeypatch.delattr(os, "O_NOFOLLOW")
     refused(setup.load, "platform_unsupported")
+
+
+# ------------------------------------------------------------------ ACL do LoadCredential (systemd 257)
+# O systemd entrega CREDENTIALS_DIRECTORY como root com uma ACL POSIX de acesso (user:<serviço>); os bits
+# de grupo do stat passam a ser a máscara da ACL. As ACLs abaixo são reais (xattr do kernel em tmp_path).
+
+ACL_XATTR = "system.posix_acl_access"
+ACL_USER_OBJ, ACL_USER, ACL_GROUP_OBJ, ACL_GROUP, ACL_MASK, ACL_OTHER = 0x01, 0x02, 0x04, 0x08, 0x10, 0x20
+ACL_UNDEFINED = 0xFFFFFFFF
+NOBODY = 65534
+
+
+def acl(*entries: tuple[int, int, int]) -> bytes:
+    return struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *entry) for entry in entries)
+
+
+def systemd_layout(
+    owner: int, perm: int, *, named: tuple[int, ...] | None = None, group_obj: int = 0,
+    groups: tuple[int, ...] = (), mask: int | None = None, other: int = 0,
+) -> bytes:
+    """Dono, ``user:<uid>`` (o serviço), ``group::---``, máscara e ``other::---``, na ordem do kernel."""
+    users = (os.geteuid(),) if named is None else named
+    return acl(
+        (ACL_USER_OBJ, owner, ACL_UNDEFINED),
+        *((ACL_USER, perm, uid) for uid in sorted(users)),
+        (ACL_GROUP_OBJ, group_obj, ACL_UNDEFINED),
+        *((ACL_GROUP, perm, gid) for gid in sorted(groups)),
+        (ACL_MASK, perm if mask is None else mask, ACL_UNDEFINED),
+        (ACL_OTHER, other, ACL_UNDEFINED),
+    )
+
+
+def set_acl(path: Path, value: bytes) -> None:
+    try:
+        os.setxattr(path, ACL_XATTR, value)
+    except OSError as error:
+        if error.errno in (errno.ENOTSUP, errno.EOPNOTSUPP):
+            pytest.skip("sistema de arquivos sem ACL POSIX")
+        raise
+
+
+def deliver_like_systemd(setup: Setup) -> None:
+    set_acl(setup.creds, systemd_layout(0o7, 0o5))
+    for name in (CRED_CAPABILITY, CRED_HMAC):
+        set_acl(setup.creds / name, systemd_layout(0o4, 0o4))
+
+
+def test_systemd_load_credential_acl_layout_is_trusted(setup: Setup) -> None:
+    deliver_like_systemd(setup)
+    assert stat.S_IMODE(setup.creds.stat().st_mode) == 0o750  # bits de grupo = máscara r-x
+    for name in (CRED_CAPABILITY, CRED_HMAC):
+        assert stat.S_IMODE((setup.creds / name).stat().st_mode) == 0o440
+    loaded = setup.load()
+    assert loaded.client.capability == CAPABILITY
+    assert loaded.client.hmac_key == HMAC_KEY
+
+
+ACL_VARIANTS: dict[str, Callable[[int, int], bytes]] = {
+    "other_named_user": lambda owner, perm: systemd_layout(owner, perm, named=(NOBODY,)),
+    "second_named_user": lambda owner, perm: systemd_layout(owner, perm, named=(os.geteuid(), NOBODY)),
+    "no_named_user": lambda owner, perm: systemd_layout(owner, perm, named=()),
+    "group_obj_access": lambda owner, perm: systemd_layout(owner, perm, group_obj=0o4),
+    "named_group": lambda owner, perm: systemd_layout(owner, perm, groups=(os.getegid(),)),
+    "write_in_mask": lambda owner, perm: systemd_layout(owner, perm | 0o2),
+    "other_access": lambda owner, perm: systemd_layout(owner, perm, other=0o4),
+}
+
+
+@pytest.mark.parametrize("variant", sorted(ACL_VARIANTS))
+def test_credentials_dir_acl_open_to_anyone_else_is_refused(setup: Setup, variant: str) -> None:
+    set_acl(setup.creds, ACL_VARIANTS[variant](0o7, 0o5))
+    refused(setup.load, "credentials_dir_untrusted", "credentials_dir")
+
+
+@pytest.mark.parametrize("variant", sorted(ACL_VARIANTS))
+@pytest.mark.parametrize("name", [CRED_CAPABILITY, CRED_HMAC])
+def test_credential_file_acl_open_to_anyone_else_is_refused(setup: Setup, variant: str, name: str) -> None:
+    deliver_like_systemd(setup)
+    set_acl(setup.creds / name, ACL_VARIANTS[variant](0o4, 0o4))
+    refused(setup.load, "credential_untrusted", name)
+
+
+def test_acl_does_not_excuse_special_bits_or_owner_execute(setup: Setup) -> None:
+    deliver_like_systemd(setup)
+    path = setup.creds / CRED_HMAC
+    for mode in (0o4440, 0o540):
+        os.chmod(path, mode)  # chmod reescreve só dono/máscara/outros; a ACL nomeada continua
+        refused(setup.load, "credential_untrusted", CRED_HMAC)
+    os.chmod(path, 0o440)
+    setup.load()
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        b"",
+        struct.pack("<I", 2),
+        struct.pack("<I", 1) + systemd_layout(0o7, 0o5)[4:],
+        systemd_layout(0o7, 0o5)[:-3],
+        systemd_layout(0o7, 0o5) + struct.pack("<HHI", 0x40, 0, 0),
+        systemd_layout(0o7, 0o5) + struct.pack("<HHI", ACL_MASK, 0o5, ACL_UNDEFINED),
+    ],
+    ids=["empty", "header_only", "version", "truncated", "unknown_tag", "duplicate_mask"],
+)
+def test_malformed_or_unknown_acl_fails_closed(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch, value: bytes
+) -> None:
+    setup.creds.chmod(0o750)  # sem ACL real: só o xattr relatado decidiria
+    monkeypatch.setattr(os, "getxattr", lambda *_args, **_kw: value)
+    refused(setup.load, "credentials_dir_untrusted", "credentials_dir")
+
+
+def test_group_bits_without_any_acl_stay_refused(setup: Setup, monkeypatch: pytest.MonkeyPatch) -> None:
+    setup.creds.chmod(0o750)
+    refused(setup.load, "credentials_dir_untrusted", "credentials_dir")
+    monkeypatch.delattr(os, "getxattr")
+    refused(setup.load, "credentials_dir_untrusted", "credentials_dir")

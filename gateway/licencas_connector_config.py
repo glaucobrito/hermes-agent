@@ -21,6 +21,7 @@ import json
 import os
 import re
 import stat
+import struct
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Final, NoReturn
@@ -137,6 +138,75 @@ def _owner_ok(info: os.stat_result) -> bool:
     return info.st_uid in (os.geteuid(), 0)
 
 
+# ACL POSIX de acesso (xattr do kernel Linux). O ``LoadCredential`` do systemd (257 no host real)
+# entrega ``CREDENTIALS_DIRECTORY`` como root com ``user:<serviço>`` e ``group::---``: os bits de grupo
+# do ``stat`` passam a ser a máscara da ACL, não acesso de grupo. Só esse formato exato é aceito.
+_ACL_XATTR: Final = "system.posix_acl_access"
+_ACL_VERSION: Final = 2
+_ACL_HEADER: Final = struct.Struct("<I")
+_ACL_ENTRY: Final = struct.Struct("<HHI")
+_ACL_USER_OBJ: Final = 0x01
+_ACL_USER: Final = 0x02
+_ACL_GROUP_OBJ: Final = 0x04
+_ACL_MASK: Final = 0x10
+_ACL_OTHER: Final = 0x20
+_ACL_SINGLETONS: Final = (
+    _ACL_USER_OBJ,
+    _ACL_USER,
+    _ACL_GROUP_OBJ,
+    _ACL_MASK,
+    _ACL_OTHER,
+)
+_ACL_WRITE: Final = 0o2
+
+
+def _acl_only_for_euid(fd: int) -> bool:
+    """Verdadeiro só para a ACL do systemd: um único ``user:<euid>`` sem escrita, grupo e outros sem acesso.
+
+    Grupo nomeado, segundo usuário nomeado, etiqueta desconhecida, xattr ausente ou malformado: falso.
+    """
+    getxattr = getattr(os, "getxattr", None)
+    if getxattr is None:
+        return False
+    try:
+        raw = getxattr(fd, _ACL_XATTR)
+    except OSError:
+        return False
+    body = len(raw) - _ACL_HEADER.size
+    if (
+        body <= 0
+        or body % _ACL_ENTRY.size
+        or _ACL_HEADER.unpack_from(raw)[0] != _ACL_VERSION
+    ):
+        return False
+    counts = dict.fromkeys(_ACL_SINGLETONS, 0)
+    for offset in range(_ACL_HEADER.size, len(raw), _ACL_ENTRY.size):
+        tag, perm, ident = _ACL_ENTRY.unpack_from(raw, offset)
+        if tag not in counts:
+            return False
+        counts[tag] += 1
+        if tag in (_ACL_GROUP_OBJ, _ACL_OTHER) and perm:
+            return False
+        if tag in (_ACL_USER, _ACL_MASK) and perm & _ACL_WRITE:
+            return False
+        if tag == _ACL_USER and ident != os.geteuid():
+            return False
+    return all(count == 1 for count in counts.values())
+
+
+def _mode_trusted(
+    fd: int, mode: int, unwanted: int, unwanted_with_acl: int | None
+) -> bool:
+    """Modo sem ``unwanted``; ou, com a ACL do systemd, sem ``unwanted_with_acl`` (máscara só leitura)."""
+    if not mode & unwanted:
+        return True
+    return (
+        unwanted_with_acl is not None
+        and not mode & unwanted_with_acl
+        and _acl_only_for_euid(fd)
+    )
+
+
 def _read_limited(fd: int, limit: int) -> bytes | None:
     """Até ``limit`` bytes; ``None`` se houver mais."""
     chunks: list[bytes] = []
@@ -156,6 +226,7 @@ def _read_trusted_file(
     dir_fd: int | None,
     field_name: str,
     unwanted_mode_bits: int,
+    unwanted_mode_bits_with_acl: int | None = None,
     untrusted: str,
     unreadable: str,
     missing: str | None,
@@ -179,7 +250,12 @@ def _read_trusted_file(
                 not stat.S_ISREG(info.st_mode)
                 or info.st_nlink != 1
                 or not _owner_ok(info)
-                or stat.S_IMODE(info.st_mode) & unwanted_mode_bits
+                or not _mode_trusted(
+                    fd,
+                    stat.S_IMODE(info.st_mode),
+                    unwanted_mode_bits,
+                    unwanted_mode_bits_with_acl,
+                )
             ):
                 reason = untrusted
             else:
@@ -242,7 +318,9 @@ class _Credentials:
                 path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
             )
             info = os.fstat(fd)
-            if not _owner_ok(info) or stat.S_IMODE(info.st_mode) & 0o077:
+            if not _owner_ok(info) or not _mode_trusted(
+                fd, stat.S_IMODE(info.st_mode), 0o077, 0o7027
+            ):
                 reason = "credentials_dir_untrusted"
         except OSError:
             reason = "credentials_dir_untrusted"
@@ -265,6 +343,7 @@ class _Credentials:
                 dir_fd=self._fd,
                 field_name=file_name,
                 unwanted_mode_bits=0o7177,
+                unwanted_mode_bits_with_acl=0o7137,
                 untrusted="credential_untrusted",
                 unreadable="credential_unreadable",
                 missing="credential_missing",

@@ -65,6 +65,7 @@ Credenciais (nomes técnicos fixos, **conteúdo** nunca em erro/repr/log): `lice
 | Diretório de credenciais | diretório real (não link), dono = usuário do processo ou root, sem acesso para grupo/outros |
 | Arquivo de credencial | aberto relativo ao diretório já validado; regular, link único, dono idem, modo sem bits além de `0600` |
 | Sem `O_NOFOLLOW`/`geteuid` (Windows) | recusa (`platform_unsupported`) |
+| ACL do `LoadCredential` (systemd 257) | aceita **só** a ACL de acesso exata do systemd: um único `user:<euid>` sem escrita, `group::---`, `other::---`, sem grupo nomeado, máscara sem escrita; aí o modo pode ter os bits de grupo da máscara (diretório sem `0o7027`, arquivo sem `0o7137`). Xattr ausente, malformado, versão/etiqueta desconhecida ou qualquer outro acesso nomeado: recusa como antes |
 
 Pais do caminho não são auditados (limite: caminho confiado pelo operador/systemd).
 
@@ -114,7 +115,7 @@ antes de qualquer credencial ser aberta) → diretório e arquivos de credencial
 - `monkeypatch` só como **tripwire** que delega ao real ou falha alto (registro de `os.open`, proibição de socket, remoção de `O_NOFOLLOW`); nada substitui o carregador nem o validador do cliente.
 - Mutação (evidência `mutation.log`): afrouxar permissão de credencial, ignorar ambiente contaminado, tirar `O_NOFOLLOW` e aceitar chave duplicada fazem testes falharem.
 - **Não provado aqui:** dono diferente do usuário do processo/root (não se faz `chown` sem privilégio; o ramo é
-  coberto por inspeção e fica como débito P3), leitura real por `LoadCredential` do systemd (U10), integração
+  coberto por inspeção e fica como débito P3), leitura real por `LoadCredential` do systemd (U10; a recusa com systemd 257 foi achada no host real em 30/11/2026 e os testes de ACL usam xattr real do kernel em `tmp_path`, mas não a unidade systemd), integração
   com bridge/Edge (U3/U9), qualquer garantia contra root (G5-root universal aberto).
 
 ## Comandos reais
