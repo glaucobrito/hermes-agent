@@ -32,8 +32,13 @@ context directory.
   before recording.
 - A message points to at most one charge: the one it quotes or whose code it
   carries. Quoting a message the agent sent, or quoting nothing, continues that
-  person's conversation (last 24 h). Quoting anything else goes to the Portal
-  alone; if it is not a charge, nothing is recorded.
+  person's conversation: the charge the same person last quoted in the past
+  24 h, if still unanswered. Quoting anything else goes to the Portal as it
+  came; if it is not a charge, nothing is recorded.
+- There is no guessing. With no quote, no code and no conversation the tool
+  refuses; the model may then look at `licencas_cobrancas_abertas` and name the
+  charge by its code. That code cannot contradict the message or the
+  conversation, nor name a charge sent after the message.
 - Statuses the tool can set never close a follow-up. Concluding, dismissing and
   changing validity happen in the Portal.
 - A charge is never resent. A send whose outcome is unknown is recorded as
@@ -66,9 +71,10 @@ context directory.
 
 ## Known limits
 
-- With several charges open, a reply that neither quotes a charge nor follows
-  the person's own quoted reply cannot be attributed; the agent asks for the
-  quote.
+- A first reply that does not quote the charge costs one more tool call (the
+  model picks the charge from the open list) or a request to quote it.
+- A reply to a charge whose receipt the Portal has not confirmed yet is
+  deferred until the next timer run confirms it.
 - The conversation memory used for attribution lives in the gateway process and
   is lost on restart.
 - A `delivery_unknown` charge needs an operator: the Portal never resends it.

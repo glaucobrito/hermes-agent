@@ -237,7 +237,7 @@ class World:
         )
 
     def charge_sent(self, token: str = TOKEN, message_id: str = CHARGE_ID, days_ago: int = 0) -> None:
-        sent_at = (self.clock() - timedelta(days=days_ago)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        sent_at = (self.clock() - timedelta(days=days_ago, minutes=1)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
         self.journal.settle(
             f"seed-{message_id}",
             {"token": token, "message_ids": [message_id], "text": f"Cobrança {token[:4]}", "sent_at": sent_at,
@@ -347,26 +347,27 @@ def test_tomorrow_is_counted_in_brasilia_not_utc(tmp_path):
     assert world.portal.calls[1][2].patch.next_contact.due_at == "2026-12-01T07:30:00-03:00"
 
 
-def test_unquoted_reply_uses_the_only_open_charge(world):
+def test_reply_that_points_to_nothing_is_never_guessed(world):
+    """One charge open or several: without a quote, a code or a conversation, the tool does not pick."""
     world.charge_sent()
-
-    run(world.gestor().registrar(message("15 dias", quote=None), resumo="Retornar em 15 dias.", retorno_em_dias=15))
-
-    assert world.portal.calls[1][2].correlation == lc.ReplyCorrelation(quote_message_id=None, token=TOKEN)
-
-
-def test_unquoted_reply_with_several_open_charges_needs_the_code(world):
-    world.charge_sent()
-    world.charge_sent(OTHER_TOKEN, "3EB0CHARGE0000000002")
     gestor = world.gestor()
 
     with pytest.raises(lg.GestorError) as error:
-        run(gestor.registrar(message(quote=None), resumo="Em andamento."))
-    assert error.value.code == "cobranca_ambigua"
+        run(gestor.registrar(message("15 dias", quote=None), resumo="Retornar em 15 dias.", retorno_em_dias=15))
+
+    assert error.value.code == "sem_referencia"
+    assert "licencas_cobrancas_abertas" in error.value.detail
     assert world.portal.calls == []
 
-    run(gestor.registrar(message(quote=None), resumo="Em andamento.", codigo=OTHER_TOKEN))
-    assert world.portal.calls[1][2].correlation.token == OTHER_TOKEN
+
+def test_the_model_can_name_the_charge_when_nothing_else_points_to_one(world):
+    world.charge_sent()
+    world.charge_sent(OTHER_TOKEN, "3EB0CHARGE0000000002")
+
+    run(world.gestor().registrar(message(quote=None), resumo="Em andamento.", codigo=OTHER_TOKEN))
+
+    assert world.portal.calls[1][2].correlation == lc.ReplyCorrelation(quote_message_id=None, token=OTHER_TOKEN)
+    assert [c["codigo"] for c in world.gestor().cobrancas_abertas()] == [TOKEN]
 
 
 def test_code_typed_in_the_message_identifies_the_charge(world):
@@ -433,13 +434,14 @@ def test_reply_quoting_the_bots_question_continues_the_persons_conversation(worl
     assert tried == [lc.ReplyCorrelation(quote_message_id=None, token=OTHER_TOKEN)]
 
 
-def test_reply_quoting_the_bots_question_with_one_open_charge(world):
+def test_reply_quoting_the_bots_question_with_no_conversation_is_not_guessed(world):
     world.charge_sent()
     lg.remember_bot_message(GROUP, BOT_QUESTION)
 
-    run(world.gestor().registrar(message("15 dias", quote=BOT_QUESTION), resumo="Vendo.", retorno_em_dias=15))
+    with pytest.raises(lg.GestorError) as error:
+        run(world.gestor().registrar(message("15 dias", quote=BOT_QUESTION), resumo="Vendo.", retorno_em_dias=15))
 
-    assert world.portal.calls[1][2].correlation == lc.ReplyCorrelation(quote_message_id=None, token=TOKEN)
+    assert error.value.code == "sem_referencia"
 
 
 def test_quote_the_journal_does_not_know_is_left_for_the_portal_to_decide(world):
@@ -491,16 +493,17 @@ def test_follow_up_to_an_unknown_quote_offers_that_quote_and_nothing_else(world)
     assert tried == [lc.ReplyCorrelation(quote_message_id=old_charge, token=None)]
 
 
-def test_an_old_unrelated_quote_does_not_hijack_a_later_plain_answer(world):
-    """Ana replied to a colleague in the morning; in the afternoon she answers the only charge."""
+def test_an_old_unrelated_quote_is_not_a_conversation(world):
+    """Ana replied to a colleague in the morning; her plain message in the afternoon points to nothing."""
     world.charge_sent()
     _seen("valeu João", quote="3EB0SOMEONEELSE00001", message_id="3EB0REPLY00000000001", minutes_ago=4 * 60)
+    plain = message("já protocolei, cobra em 10 dias", quote=None, message_id="3EB0REPLY00000000002")
 
-    run(world.gestor().registrar(
-        message("já protocolei, cobra em 10 dias", quote=None, message_id="3EB0REPLY00000000002"),
-        resumo="Protocolado.", retorno_em_dias=10,
-    ))
+    with pytest.raises(lg.GestorError) as error:
+        run(world.gestor().registrar(plain, resumo="Protocolado.", retorno_em_dias=10))
+    assert error.value.code == "sem_referencia"
 
+    run(world.gestor().registrar(plain, resumo="Protocolado.", retorno_em_dias=10, codigo=TOKEN))
     assert world.portal.calls[1][2].correlation == lc.ReplyCorrelation(quote_message_id=None, token=TOKEN)
 
 
@@ -774,39 +777,59 @@ def test_an_older_open_charge_is_not_revived_after_the_subject_changed(world):
             resumo="30 dias.", retorno_em_dias=30,
         ))
 
-    assert error.value.code == "cobranca_ambigua"
+    assert error.value.code == "sem_referencia"
     assert world.portal.calls == []
 
 
-def test_a_charge_sent_after_the_last_answer_is_the_new_subject(world):
-    """Queue flow: Ana answered B; the system then sent C; her plain reply is about C."""
-    world.charge_sent(OTHER_TOKEN, "3EB0CHARGE0000000002", days_ago=1)
-    world.journal.mark_answered(OTHER_TOKEN, "2026-11-30T12:40:00.000000Z")
-    _seen("a segunda está na prefeitura, 20 dias", quote="3EB0CHARGE0000000002",
-          message_id="3EB0REPLY00000000002", minutes_ago=20)
-    world.charge_sent("c3" * 20, "3EB0CHARGE0000000003")
+def test_a_charge_sent_after_the_message_cannot_be_what_it_answers(world):
+    """The timer sends a new charge while an earlier plain message is still being handled."""
+    world.charge_sent()
+    earlier = message("já vi isso, 10 dias", quote=None, message_id="3EB0REPLY00000000003")
+    late = (OPEN + timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    world.journal.settle("seed-late", {"token": OTHER_TOKEN, "message_ids": ["3EB0CHARGE0000000009"],
+                                       "text": "x", "sent_at": late, "answered_at": None})
 
-    run(world.gestor().registrar(
-        message("essa também, 10 dias", quote=None, message_id="3EB0REPLY00000000003"),
-        resumo="Ok.", retorno_em_dias=10,
-    ))
+    with pytest.raises(lg.GestorError) as error:
+        run(world.gestor().registrar(earlier, resumo="Ok.", retorno_em_dias=10, codigo=OTHER_TOKEN))
+    assert error.value.code == "codigo_conflitante"
+    assert world.portal.calls == []
 
-    assert world.portal.calls[1][2].correlation == lc.ReplyCorrelation(quote_message_id=None, token="c3" * 20)
+    run(world.gestor().registrar(earlier, resumo="Ok.", retorno_em_dias=10, codigo=TOKEN))
+    assert world.portal.calls[1][2].correlation.token == TOKEN
 
 
 def test_an_answered_charge_is_not_an_implicit_anchor(world):
-    """Ana answered charge A an hour ago; her plain reply now is about the only charge still open."""
+    """Ana answered charge A an hour ago; her plain reply now does not inherit A."""
     world.charge_sent(days_ago=1)
     world.journal.mark_answered(TOKEN, "2026-11-30T12:00:00.000000Z")
     _seen("a primeira está ok", quote=CHARGE_ID, message_id="3EB0REPLY00000000001", minutes_ago=60)
     world.charge_sent(OTHER_TOKEN, "3EB0CHARGE0000000002")
 
-    run(world.gestor().registrar(
-        message("a outra também, 10 dias", quote=None, message_id="3EB0REPLY00000000002"),
-        resumo="Ok.", retorno_em_dias=10,
-    ))
+    with pytest.raises(lg.GestorError) as error:
+        run(world.gestor().registrar(
+            message("a outra também, 10 dias", quote=None, message_id="3EB0REPLY00000000002"),
+            resumo="Ok.", retorno_em_dias=10,
+        ))
 
-    assert world.portal.calls[1][2].correlation == lc.ReplyCorrelation(quote_message_id=None, token=OTHER_TOKEN)
+    assert error.value.code == "sem_referencia"
+
+
+def test_reply_to_a_charge_whose_receipt_is_still_pending_is_deferred(world):
+    """The message is out but the Portal has not taken its receipt yet: a reply cannot be recorded."""
+    world.claim()
+    world.portal.fail["confirm"] = [unavailable()]
+    run(world.gestor().cobrar())
+    world.portal.calls.clear()
+
+    with pytest.raises(lg.GestorError) as error:
+        run(world.gestor().registrar(message(quote=CHARGE_ID), resumo="Em andamento."))
+    assert error.value.code == "cobranca_sem_recibo"
+    assert world.portal.calls == []
+
+    run(world.gestor().cobrar())
+    world.portal.calls.clear()
+    run(world.gestor().registrar(message(quote=CHARGE_ID), resumo="Em andamento."))
+    assert world.portal.calls[1][2].correlation == lc.ReplyCorrelation(quote_message_id=CHARGE_ID, token=TOKEN)
 
 
 def test_bot_messages_are_remembered_per_chat_and_bounded():
@@ -833,19 +856,18 @@ def test_conversation_older_than_a_day_or_from_someone_else_is_not_an_anchor(wor
     with pytest.raises(lg.GestorError) as error:
         run(world.gestor().registrar(message("15 dias", quote=None, message_id="3EB0REPLY00000000002"), resumo="Vendo."))
 
-    assert error.value.code == "cobranca_ambigua"
+    assert error.value.code == "sem_referencia"
 
 
-def test_answered_and_old_charges_are_not_open(world):
+def test_answered_and_old_charges_are_not_listed_as_open(world):
     world.charge_sent(days_ago=31)
     gestor = world.gestor()
-
-    with pytest.raises(lg.GestorError) as error:
-        run(gestor.registrar(message(quote=None), resumo="Em andamento."))
-    assert error.value.code == "sem_cobranca_aberta"
+    assert gestor.cobrancas_abertas() == []
 
     world.charge_sent(OTHER_TOKEN, "3EB0CHARGE0000000002")
-    run(gestor.registrar(message(quote=None), resumo="Em andamento."))
+    assert [c["codigo"] for c in gestor.cobrancas_abertas()] == [OTHER_TOKEN]
+
+    run(gestor.registrar(message(quote="3EB0CHARGE0000000002"), resumo="Em andamento."))
     assert gestor.cobrancas_abertas() == []
 
 

@@ -575,18 +575,24 @@ class Gestor:
     def _correlation(self, message: GroupMessage, codigo: str | None) -> lc.ReplyCorrelation:
         """A que cobrança esta mensagem responde. Só o transporte e o diário decidem; o Portal confere.
 
-        Cada mensagem aponta, sozinha, para no máximo um assunto: a cobrança citada ou cujo código
-        ela traz. Citar a pergunta do próprio Hermes, ou não citar nada, é continuar a conversa: vale
-        o assunto da mensagem anterior da mesma pessoa, se essa cobrança ainda não foi respondida.
-        Citar qualquer outra coisa pode ser uma cobrança anterior a este diário; essa citação vai
-        sozinha ao Portal e, se ele não a reconhecer, nada é gravado: nunca se troca por outra
-        cobrança. O código vindo do modelo só vale quando a mensagem não aponta para nada.
+        * A mensagem aponta, sozinha, para no máximo um assunto: a cobrança que ela cita ou cujo código
+          traz. Uma citação que o diário não conhece vai ao Portal como veio (pode ser uma cobrança
+          anterior ao diário); se ele não a reconhecer, nada é gravado.
+        * Citar a pergunta do próprio Hermes, ou não citar nada, é continuar a conversa: vale a
+          cobrança que a MESMA pessoa citou por último nas últimas 24 h, se ainda sem resposta.
+        * Não há palpite: sem assunto e sem conversa, só o código informado vale. Quem escolhe o
+          código é o modelo, olhando ``licencas_cobrancas_abertas``; ele não pode contrariar o que a
+          mensagem ou a conversa apontam, nem apontar para uma cobrança enviada depois da mensagem.
         """
         if codigo is not None and lc._PROMPT_TOKEN.fullmatch(codigo) is None:
             raise GestorError("codigo_invalido", "O código da cobrança não tem o formato esperado.")
-        charges = self._journal.snapshot()["charges"]
-        by_message = {mid: charge for charge in charges for mid in charge.get("message_ids", [])}
+        journal = self._journal.snapshot()
+        charges = journal["charges"]
+        awaiting = {entry.get("token") for entry in journal["pending"]}
+        by_message = {mid: entry for entry in (*charges, *journal["pending"]) for mid in entry.get("message_ids", [])}
         answered = {charge.get("token") for charge in charges if charge.get("answered_at")}
+        sent_at = {entry.get("token"): str(entry.get("sent_at") or entry.get("accepted_at") or "")
+                   for entry in (*charges, *journal["pending"])}
         now = self._now()
 
         def subject(candidate: GroupMessage) -> lc.ReplyCorrelation | None:
@@ -608,8 +614,6 @@ class Gestor:
             if charge is not None:
                 return lc.ReplyCorrelation(quote_message_id=quote if current else None, token=charge.get("token"))
             if quote is not None and not is_bot_message(candidate.chat_id, quote):
-                # Citação explícita que o diário não conhece: vai ao Portal como veio, com o código
-                # do texto se houver. Nunca é trocada por outra cobrança.
                 return lc.ReplyCorrelation(quote_message_id=quote, token=code)
             return lc.ReplyCorrelation(quote_message_id=None, token=code) if code is not None else None
 
@@ -618,16 +622,12 @@ class Gestor:
                 return a.token == b.token
             return a.token is None and b.token is None and a.quote_message_id == b.quote_message_id
 
-        def unanswered(found: lc.ReplyCorrelation) -> bool:
-            return found.token is None or found.token not in answered
-
         others = other_messages_from(message)
         found = subject(message)
-        # Quando a conversa desta pessoa mudou de assunto pela última vez sem deixar uma cobrança em
-        # aberto (ela respondeu outra, ou mandou algo ambíguo). Cobrança mais antiga que isso não é
-        # retomada por uma mensagem que não aponta para nada.
-        subject_closed_at: datetime | None = None
         if found is None:
+            # A conversa desta pessoa: a última mensagem dela que apontou para algo decide. Se foi uma
+            # cobrança já respondida, ou algo ambíguo, a conversa não aponta para nada (não se volta
+            # a uma cobrança mais antiga).
             for earlier in others:
                 age = now - earlier.received_at
                 if earlier.received_at > message.received_at or age > CONVERSATION_MAX_AGE:
@@ -635,11 +635,10 @@ class Gestor:
                 anchor = subject(earlier)
                 if anchor is None:
                     continue
-                if anchor.quote_message_id is not None and anchor.token is None and age > UNKNOWN_QUOTE_MAX_AGE:
+                unknown_quote = anchor.quote_message_id is not None and anchor.token is None
+                if unknown_quote and age > UNKNOWN_QUOTE_MAX_AGE:
                     continue
-                if anchor is _AMBIGUOUS or not unanswered(anchor):
-                    subject_closed_at = earlier.received_at
-                else:
+                if anchor is not _AMBIGUOUS and anchor.token not in answered:
                     found = anchor
                 break
         if codigo is not None:
@@ -650,28 +649,29 @@ class Gestor:
                     "A mensagem ou a conversa desta pessoa aponta para outra cobrança. Não informe código "
                     "nesse caso.",
                 )
+            if sent_at.get(codigo, "") > _micros(message.received_at):
+                raise GestorError(
+                    "codigo_conflitante",
+                    "Essa cobrança foi enviada depois da mensagem da pessoa: ela não pode ser a resposta.",
+                )
             found = found if found is not None else given
         if found is None:
-            ambiguous = GestorError(
-                "cobranca_ambigua",
-                "Não dá para saber a qual cobrança a pessoa se refere. Peça para ela responder citando a "
-                "mensagem da cobrança, ou use licencas_cobrancas_abertas e informe o código.",
+            raise GestorError(
+                "sem_referencia",
+                "A mensagem não cita nenhuma cobrança e a pessoa não vinha respondendo a uma. Veja "
+                "licencas_cobrancas_abertas: se uma única cobrança corresponde ao que a pessoa disse, informe "
+                "o código dela; senão, peça para a pessoa responder citando a mensagem da cobrança.",
             )
-            open_charges = self._open_charges(charges)
-            if subject_closed_at is not None and open_charges:
-                closed = _micros(subject_closed_at)
-                open_charges = [c for c in open_charges if str(c.get("sent_at", "")) > closed]
-                if not open_charges:
-                    raise ambiguous
-            if not open_charges:
-                raise GestorError("sem_cobranca_aberta", "Não há cobrança enviada aguardando resposta.")
-            if len(open_charges) > 1:
-                raise ambiguous
-            found = lc.ReplyCorrelation(quote_message_id=None, token=open_charges[0].get("token"))
+        if found.token is not None and found.token in awaiting:
+            raise GestorError(
+                "cobranca_sem_recibo",
+                "Essa cobrança acabou de ser enviada e o Portal ainda não confirmou o recebimento. Não "
+                "registre agora; avise que você registra em alguns minutos e peça para a pessoa repetir.",
+            )
         # Mensagens que chegam enquanto o agente está ocupado são juntadas à primeira e viram um turno
-        # só, com o id da primeira. Se uma mensagem POSTERIOR aponta para outra cobrança ainda sem
-        # resposta, não dá para saber qual o modelo está registrando: nenhuma é gravada. Uma nova
-        # resposta, sozinha, passa: nada chegou depois dela.
+        # só, com o id da primeira. Se uma mensagem POSTERIOR aponta para outra cobrança, não dá para
+        # saber qual o modelo está registrando: nenhuma é gravada. Uma nova resposta, sozinha, passa:
+        # nada chegou depois dela.
         for other in others:
             if not message.received_at < other.received_at <= message.received_at + BURST_WINDOW:
                 continue
