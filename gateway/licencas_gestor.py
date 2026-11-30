@@ -188,6 +188,26 @@ def is_bot_message(chat_id: str, message_id: str) -> bool:
         return (chat_id, message_id) in _bot_messages
 
 
+#: Mensagens que já viraram um registro neste processo: cada mensagem responde a uma cobrança só.
+_registered: OrderedDict[tuple[str, str], None] = OrderedDict()
+
+
+def _claim_registration(message: GroupMessage) -> bool:
+    key = (message.chat_id, message.message_id)
+    with _recent_lock:
+        if key in _registered:
+            return False
+        _registered[key] = None
+        while len(_registered) > RECENT_MESSAGES:
+            _registered.popitem(last=False)
+        return True
+
+
+def _release_registration(message: GroupMessage) -> None:
+    with _recent_lock:
+        _registered.pop((message.chat_id, message.message_id), None)
+
+
 def _person(jid: str) -> str:
     """O mesmo participante com ou sem sufixo de dispositivo."""
     user, _, domain = jid.partition("@")
@@ -519,17 +539,7 @@ class Gestor:
             return a.token is None and b.token is None and a.quote_message_id == b.quote_message_id
 
         others = other_messages_from(message)
-        own = subject(message)
-        if codigo is not None:
-            given = lc.ReplyCorrelation(quote_message_id=None, token=codigo)
-            if own is not None and not same(own, given):
-                raise GestorError(
-                    "codigo_conflitante",
-                    "A mensagem aponta para outra cobrança. Não informe código quando a pessoa citou a cobrança.",
-                )
-            found = own if own is not None else given
-        else:
-            found = own
+        found = subject(message)
         if found is None:
             for earlier in others:
                 age = now - earlier.received_at
@@ -542,6 +552,15 @@ class Gestor:
                     continue
                 found = anchor
                 break
+        if codigo is not None:
+            given = lc.ReplyCorrelation(quote_message_id=None, token=codigo)
+            if found is not None and not same(found, given):
+                raise GestorError(
+                    "codigo_conflitante",
+                    "A mensagem ou a conversa desta pessoa aponta para outra cobrança. Não informe código "
+                    "nesse caso.",
+                )
+            found = found if found is not None else given
         if found is None:
             open_charges = self._open_charges(charges)
             if len(open_charges) == 1:
@@ -554,11 +573,12 @@ class Gestor:
                     "Há mais de uma cobrança aguardando resposta. Peça para a pessoa responder citando a "
                     "mensagem da cobrança, ou use licencas_cobrancas_abertas e informe o código.",
                 )
-        # Mensagens em sequência podem ter chegado ao modelo como um turno só. Se outra delas aponta
-        # para uma cobrança diferente e ainda sem resposta, não dá para saber qual o modelo está
-        # registrando: nenhuma é gravada.
+        # Mensagens que chegam enquanto o agente está ocupado são juntadas à primeira e viram um turno
+        # só, com o id da primeira. Se uma mensagem POSTERIOR aponta para outra cobrança ainda sem
+        # resposta, não dá para saber qual o modelo está registrando: nenhuma é gravada. Uma nova
+        # resposta, sozinha, passa: nada chegou depois dela.
         for other in others:
-            if abs(other.received_at - message.received_at) > BURST_WINDOW:
+            if not message.received_at < other.received_at <= message.received_at + BURST_WINDOW:
                 continue
             theirs = subject(other)
             if theirs is None or same(theirs, found) or theirs.token in answered:
@@ -620,6 +640,26 @@ class Gestor:
             raise GestorError("situacao_invalida", "Situação fora da lista: " + ", ".join(SITUACOES) + ".")
         due_at = self._due_at(retorno_em_dias, data_retorno)
         correlation = self._correlation(message, codigo)
+        if not _claim_registration(message):
+            raise GestorError(
+                "mensagem_ja_registrada",
+                "Esta mensagem já foi registrada. Cada mensagem registra uma cobrança: para outra cobrança, "
+                "peça à pessoa uma resposta citando essa cobrança.",
+            )
+        try:
+            return await self._record(message, correlation, resumo, situacao, due_at)
+        except BaseException:
+            _release_registration(message)
+            raise
+
+    async def _record(
+        self,
+        message: GroupMessage,
+        correlation: lc.ReplyCorrelation,
+        resumo: str,
+        situacao: str | None,
+        due_at: str | None,
+    ) -> dict[str, object]:
         disposition = lc.ApplyReply(
             correlation=correlation,
             patch=lc.ReplyPatch(
@@ -779,6 +819,10 @@ class Gestor:
         if isinstance(durable, Mapping) and durable.get("enabled") is True:
             # Com o transporte durável ligado a bridge recusa o envio comum para o grupo.
             return "durable_ligado"
+        groups = health.get("allowedGroupChats")
+        if health.get("mode") != "bot" or not isinstance(groups, list) or self._group not in groups:
+            # Fora do modo bot, ou sem o grupo liberado, a bridge descarta as respostas dos participantes.
+            return "bridge_nao_ouve_o_grupo"
         if await bridge.participants() is None:
             # A conta logada na bridge não enxerga o grupo configurado.
             return "grupo_inacessivel"
@@ -855,8 +899,9 @@ class Gestor:
         except lc.LicencasRejectedError as error:
             _note("confirm_refused", status=error.status, code=error.code)
             if error.status == 404 or (error.status == 409 and error.code in _CONFIRM_TERMINAL):
-                # Tentativa superada ou cobrança inexistente: este recibo nunca será aceito.
-                self._settle(pending, sent=True)
+                # Tentativa superada ou cobrança inexistente: este recibo nunca será aceito, e uma
+                # resposta a esta mensagem não teria onde ser gravada.
+                self._settle(pending, sent=True, usable=False)
             # O resto (autorização, epoch) pode ser corrigido: o recibo espera a próxima rodada.
             return False
         except lc.LicencasError as error:
@@ -865,7 +910,7 @@ class Gestor:
         self._settle(pending, sent=True)
         return True
 
-    def _settle(self, pending: Mapping[str, Any], *, sent: bool) -> None:
+    def _settle(self, pending: Mapping[str, Any], *, sent: bool, usable: bool = True) -> None:
         charge = None
         if sent:
             charge = {
@@ -873,7 +918,8 @@ class Gestor:
                 "message_ids": list(pending["message_ids"]),
                 "text": pending["text"],
                 "sent_at": pending["accepted_at"],
-                "answered_at": None,
+                # ``answered_at`` preenchido tira a cobrança das abertas e das âncoras de conversa.
+                "answered_at": None if usable else "recibo_recusado",
             }
         with contextlib.suppress(GestorError, OSError):
             self._journal.settle(pending["attempt_id"], charge)
@@ -901,7 +947,7 @@ class Gestor:
             try:
                 if str(entry["accepted_at"]) < oldest:
                     _note("pending_given_up", attempt=entry["attempt_id"])
-                    self._settle(entry, sent=True)
+                    self._settle(entry, sent=True, usable=False)
                     continue
                 await self._confirm(portal, entry)
             except (KeyError, TypeError, ValueError):

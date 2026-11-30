@@ -207,7 +207,9 @@ class World:
         self.journal = lg.Journal(tmp_path / "licencas-gestor")
         self.sent: list[tuple[str, str]] = []
         self.send_result: tuple[str, ...] | None = (CHARGE_ID,)
-        self.health: dict | None = {"status": "connected", "durable": {"enabled": False}}
+        self.health: dict | None = {
+            "status": "connected", "mode": "bot", "allowedGroupChats": [GROUP], "durable": {"enabled": False},
+        }
         self.slept: list[float] = []
 
     async def _send(self, bridge_url, chat_id, text):
@@ -298,11 +300,13 @@ def test_reply_quoting_the_charge_is_recorded_once_with_summary_and_return_date(
 
 def test_envelope_id_is_stable_per_message_and_differs_between_messages(world):
     world.charge_sent()
+    world.portal.fail["record"] = [unavailable()]
     gestor = world.gestor()
 
+    with pytest.raises(lg.GestorError):
+        run(gestor.registrar(message(), resumo="Primeira."))
     run(gestor.registrar(message(), resumo="Primeira."))
-    run(gestor.registrar(message(), resumo="Primeira."))
-    run(gestor.registrar(message(message_id="3EB0REPLY00000000002"), resumo="Outra."))
+    run(gestor.registrar(message(message_id="3EB0REPLY00000000002", quote=None, text=f"{TOKEN} ok"), resumo="Outra."))
 
     ids = [call[1].envelope_id for call in world.portal.calls if call[0] == "ingest"]
     assert ids[0] == ids[1] != ids[2]
@@ -386,11 +390,11 @@ def _seen(text, *, quote=None, sender=ANA, message_id, minutes_ago=1, chat=GROUP
 
 @pytest.fixture(autouse=True)
 def _fresh_conversation():
-    lg._recent.clear()
-    lg._bot_messages.clear()
+    for memory in (lg._recent, lg._bot_messages, lg._registered):
+        memory.clear()
     yield
-    lg._recent.clear()
-    lg._bot_messages.clear()
+    for memory in (lg._recent, lg._bot_messages, lg._registered):
+        memory.clear()
 
 
 BOT_QUESTION = "3EB0BOTQUESTION00001"
@@ -517,16 +521,72 @@ def test_code_from_the_model_cannot_override_what_the_message_points_to(world):
     assert world.portal.calls[1][2].correlation == lc.ReplyCorrelation(quote_message_id=CHARGE_ID, token=TOKEN)
 
 
+def test_code_from_the_model_cannot_override_the_charge_of_the_conversation(world):
+    """Ana quoted charge A an hour ago; now she answers the bot's question. A code for B is refused."""
+    world.charge_sent()
+    world.charge_sent(OTHER_TOKEN, "3EB0CHARGE0000000002")
+    _seen("estou vendo", quote=CHARGE_ID, message_id="3EB0REPLY00000000001", minutes_ago=60)
+    lg.remember_bot_message(GROUP, BOT_QUESTION)
+    follow_up = message("15 dias", quote=BOT_QUESTION, message_id="3EB0REPLY00000000002")
+
+    with pytest.raises(lg.GestorError) as error:
+        run(world.gestor().registrar(follow_up, resumo="Vendo.", retorno_em_dias=15, codigo=OTHER_TOKEN))
+    assert error.value.code == "codigo_conflitante"
+    assert world.portal.calls == []
+
+    run(world.gestor().registrar(follow_up, resumo="Vendo.", retorno_em_dias=15, codigo=TOKEN))
+    assert world.portal.calls[1][2].correlation.token == TOKEN
+
+
+def test_a_message_records_one_charge_only(world):
+    """A second registrar call in the same turn would reuse the same message for another reply."""
+    world.charge_sent()
+    gestor = world.gestor()
+    run(gestor.registrar(message(), resumo="Em andamento.", retorno_em_dias=10))
+    calls = len(world.portal.calls)
+
+    with pytest.raises(lg.GestorError) as error:
+        run(world.gestor().registrar(message(), resumo="Outra resposta.", retorno_em_dias=20))
+
+    assert error.value.code == "mensagem_ja_registrada"
+    assert len(world.portal.calls) == calls
+
+
+def test_a_failed_registration_can_be_tried_again_with_the_same_message(world):
+    world.charge_sent()
+    world.portal.fail["ingest"] = [unavailable()]
+    with pytest.raises(lg.GestorError):
+        run(world.gestor().registrar(message(), resumo="Em andamento."))
+
+    assert run(world.gestor().registrar(message(), resumo="Em andamento."))["registrado"] is True
+
+
+def test_retry_after_a_burst_is_accepted(world):
+    """After being asked to answer one charge at a time, the fresh quoted reply must go through."""
+    world.charge_sent()
+    world.charge_sent(OTHER_TOKEN, "3EB0CHARGE0000000002")
+    _seen("a primeira ok", quote=CHARGE_ID, message_id="3EB0REPLY00000000001", minutes_ago=3)
+    _seen("a segunda na prefeitura", quote="3EB0CHARGE0000000002", message_id="3EB0REPLY00000000002", minutes_ago=3)
+
+    run(world.gestor().registrar(
+        message("a primeira está ok, 10 dias", quote=CHARGE_ID, message_id="3EB0REPLY00000000003"),
+        resumo="Ok.", retorno_em_dias=10,
+    ))
+
+    assert world.portal.calls[1][2].correlation.token == TOKEN
+
+
 def test_replies_to_different_charges_in_a_burst_are_not_recorded_blindly(world):
     """Messages sent in quick succession can reach the model as one turn: the tool cannot tell which
     one the model is recording, so it records none until they come one at a time."""
     world.charge_sent()
     world.charge_sent(OTHER_TOKEN, "3EB0CHARGE0000000002")
+    first = _seen("o primeiro está ok", quote=CHARGE_ID, message_id="3EB0REPLY00000000001", minutes_ago=1)
     _seen("o segundo está na prefeitura, 20 dias", quote="3EB0CHARGE0000000002",
           message_id="3EB0REPLY00000000002", minutes_ago=0)
 
     with pytest.raises(lg.GestorError) as error:
-        run(world.gestor().registrar(message(quote=CHARGE_ID), resumo="Na prefeitura.", retorno_em_dias=20))
+        run(world.gestor().registrar(first, resumo="Na prefeitura.", retorno_em_dias=20))
 
     assert error.value.code == "respostas_em_sequencia"
     assert world.portal.calls == []
@@ -536,13 +596,14 @@ def test_burst_about_the_same_charge_or_an_answered_one_is_fine(world):
     world.charge_sent()
     world.charge_sent(OTHER_TOKEN, "3EB0CHARGE0000000002")
     world.journal.mark_answered(OTHER_TOKEN, "2026-11-30T12:00:00.000000Z")
-    _seen("já respondi a outra", quote="3EB0CHARGE0000000002", message_id="3EB0REPLY00000000000", minutes_ago=3)
-    _seen("e cobra em 15 dias", quote=None, message_id="3EB0REPLY00000000002", minutes_ago=0)
-    _seen("isso", quote=CHARGE_ID, message_id="3EB0REPLY00000000003", minutes_ago=0)
+    current = _seen("estou vendo", quote=CHARGE_ID, message_id="3EB0REPLY00000000001", minutes_ago=2)
+    _seen("já respondi a outra", quote="3EB0CHARGE0000000002", message_id="3EB0REPLY00000000002", minutes_ago=1)
+    _seen("e cobra em 15 dias", quote=None, message_id="3EB0REPLY00000000003", minutes_ago=1)
+    _seen("isso", quote=CHARGE_ID, message_id="3EB0REPLY00000000004", minutes_ago=0)
     _seen("outra pessoa, outra cobrança", quote="3EB0CHARGE0000000002", sender=STRANGER,
           message_id="3EB0OTHERPERSON00001", minutes_ago=0)
 
-    run(world.gestor().registrar(message(quote=CHARGE_ID), resumo="Em andamento.", retorno_em_dias=15))
+    run(world.gestor().registrar(current, resumo="Em andamento.", retorno_em_dias=15))
 
     assert world.portal.calls[1][2].correlation.token == TOKEN
 
@@ -809,7 +870,12 @@ def test_portal_window_answer_is_respected(world):
     [
         (None, "bridge_desconectada"),
         ({"status": "disconnected"}, "bridge_desconectada"),
-        ({"status": "connected", "durable": {"enabled": True}}, "durable_ligado"),
+        ({"status": "connected", "mode": "bot", "allowedGroupChats": [GROUP], "durable": {"enabled": True}},
+         "durable_ligado"),
+        ({"status": "connected", "mode": "self-chat", "allowedGroupChats": [GROUP]}, "bridge_nao_ouve_o_grupo"),
+        ({"status": "connected", "allowedGroupChats": [GROUP]}, "bridge_nao_ouve_o_grupo"),
+        ({"status": "connected", "mode": "bot", "allowedGroupChats": [OTHER_GROUP]}, "bridge_nao_ouve_o_grupo"),
+        ({"status": "connected", "mode": "bot"}, "bridge_nao_ouve_o_grupo"),
     ],
 )
 def test_nothing_is_claimed_when_the_bridge_cannot_send(world, health, state):
@@ -920,6 +986,7 @@ def test_receipt_the_portal_will_never_accept_stops_being_retried(world, refusal
 
     journal = world.journal.snapshot()
     assert journal["pending"] == [] and len(journal["charges"]) == 1
+    assert world.gestor().cobrancas_abertas() == [], "a charge the Portal refused is not offered for replies"
 
 
 @pytest.mark.parametrize("refusal", [rejected(401, "unauthorized"), rejected(403, "forbidden_authority"), rejected(409, "epoch_stale")])

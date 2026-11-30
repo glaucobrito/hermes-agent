@@ -758,6 +758,10 @@ app.get('/health', (req, res) => {
     queueLength: messageQueue.length,
     uptime: process.uptime(),
     durable: durable ? durable.stats() : { enabled: false },
+    // What decides whether a group reply reaches the gateway: self-chat mode drops every
+    // message from other people; in bot mode a non-allowlisted sender needs a listed group.
+    mode: WHATSAPP_MODE,
+    allowedGroupChats: Array.from(ALLOWED_GROUP_CHATS),
   });
 });
 

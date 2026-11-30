@@ -40,8 +40,14 @@ context directory.
   `delivery_unknown`; a receipt the Portal could not take yet stays pending and
   is retried on the next run.
 - Nothing is claimed while the window is closed, the bridge is disconnected,
-  the group is still on the durable transport or under the connector guard, or
-  the bridge account cannot see the group.
+  the group is still on the durable transport or under the connector guard, the
+  bridge cannot hear the group (not in bot mode, or the group is not in
+  `WHATSAPP_GROUP_ALLOWED_CHATS`), or its account cannot see the group.
+- A message records one charge. When later messages of the same person point to
+  another unanswered charge (they may have reached the model as one turn),
+  nothing is recorded and the person is asked to answer one charge at a time.
+- A code supplied by the model only counts when neither the message nor the
+  person's conversation points to a charge.
 
 ## Turning it on for a group
 
@@ -67,6 +73,7 @@ context directory.
   is lost on restart.
 - A `delivery_unknown` charge needs an operator: the Portal never resends it.
 - A message that arrives while the gateway is down is not replayed.
-- `cobrar` does not prove which account the bridge is logged in as, and does
-  not check the bridge mode (`self-chat` drops group messages).
+- `cobrar` does not prove which account the bridge is logged in as.
+- With streaming or voice replies enabled for the group, `[SILENT]` is not
+  fully suppressed. Both are off in the pilot.
 - `WHATSAPP_GROUP_ALLOWED_CHATS` is environment-only.
