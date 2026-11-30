@@ -211,6 +211,7 @@ class World:
             "status": "connected", "mode": "bot", "allowedGroupChats": [GROUP], "durable": {"enabled": False},
         }
         self.slept: list[float] = []
+        self.gateway_block: str | None = None
 
     async def _send(self, bridge_url, chat_id, text):
         self.sent.append((chat_id, text))
@@ -230,6 +231,7 @@ class World:
             bridge=lambda: self.bridge,
             send=self._send,
             health=self._health,
+            gateway_ready=lambda group: self.gateway_block,
             now=self.clock,
             sleep=self._sleep,
         )
@@ -743,12 +745,47 @@ def test_burst_about_the_same_charge_or_an_answered_one_is_fine(world):
     assert world.portal.calls[1][2].correlation.token == TOKEN
 
 
+def test_an_older_open_charge_is_not_revived_after_the_subject_changed(world):
+    """A is open and older. Ana then quoted and answered B. Her plain follow-up is about B, not A."""
+    world.charge_sent(days_ago=1)
+    world.charge_sent(OTHER_TOKEN, "3EB0CHARGE0000000002", days_ago=1)
+    world.journal.mark_answered(OTHER_TOKEN, "2026-11-30T12:40:00.000000Z")
+    _seen("sobre a primeira, estou vendo", quote=CHARGE_ID, message_id="3EB0REPLY00000000001", minutes_ago=120)
+    _seen("a segunda está na prefeitura, 20 dias", quote="3EB0CHARGE0000000002",
+          message_id="3EB0REPLY00000000002", minutes_ago=20)
+
+    with pytest.raises(lg.GestorError) as error:
+        run(world.gestor().registrar(
+            message("na verdade 30 dias", quote=None, message_id="3EB0REPLY00000000003"),
+            resumo="30 dias.", retorno_em_dias=30,
+        ))
+
+    assert error.value.code == "cobranca_ambigua"
+    assert world.portal.calls == []
+
+
+def test_a_charge_sent_after_the_last_answer_is_the_new_subject(world):
+    """Queue flow: Ana answered B; the system then sent C; her plain reply is about C."""
+    world.charge_sent(OTHER_TOKEN, "3EB0CHARGE0000000002", days_ago=1)
+    world.journal.mark_answered(OTHER_TOKEN, "2026-11-30T12:40:00.000000Z")
+    _seen("a segunda está na prefeitura, 20 dias", quote="3EB0CHARGE0000000002",
+          message_id="3EB0REPLY00000000002", minutes_ago=20)
+    world.charge_sent("c3" * 20, "3EB0CHARGE0000000003")
+
+    run(world.gestor().registrar(
+        message("essa também, 10 dias", quote=None, message_id="3EB0REPLY00000000003"),
+        resumo="Ok.", retorno_em_dias=10,
+    ))
+
+    assert world.portal.calls[1][2].correlation == lc.ReplyCorrelation(quote_message_id=None, token="c3" * 20)
+
+
 def test_an_answered_charge_is_not_an_implicit_anchor(world):
     """Ana answered charge A an hour ago; her plain reply now is about the only charge still open."""
-    world.charge_sent()
-    world.charge_sent(OTHER_TOKEN, "3EB0CHARGE0000000002")
+    world.charge_sent(days_ago=1)
     world.journal.mark_answered(TOKEN, "2026-11-30T12:00:00.000000Z")
     _seen("a primeira está ok", quote=CHARGE_ID, message_id="3EB0REPLY00000000001", minutes_ago=60)
+    world.charge_sent(OTHER_TOKEN, "3EB0CHARGE0000000002")
 
     run(world.gestor().registrar(
         message("a outra também, 10 dias", quote=None, message_id="3EB0REPLY00000000002"),
@@ -1029,6 +1066,48 @@ def test_nothing_is_claimed_while_the_group_is_still_under_the_connector_guard(w
 
     assert run(world.gestor().cobrar())["estado"] == "grupo_sob_guarda"
     assert world.portal.calls == [] and world.sent == []
+
+
+def test_nothing_is_claimed_when_the_gateway_would_not_hear_the_replies(world):
+    world.claim()
+    world.gateway_block = "gateway_nao_atende_o_grupo"
+
+    assert run(world.gestor().cobrar())["estado"] == "gateway_nao_atende_o_grupo"
+    assert world.portal.calls == [] and world.sent == []
+
+
+@pytest.mark.parametrize(
+    "whatsapp, expected",
+    [
+        ({"group_policy": "allowlist", "group_allow_from": [GROUP], "channel_toolsets": {GROUP: ["licencas", "memory"]}}, None),
+        ({"channel_toolsets": {GROUP: ["licencas"]}}, None),
+        ({"group_policy": "allowlist", "group_allow_from": [OTHER_GROUP], "channel_toolsets": {GROUP: ["licencas"]}},
+         "gateway_nao_atende_o_grupo"),
+        ({"group_policy": "disabled", "channel_toolsets": {GROUP: ["licencas"]}}, "gateway_nao_atende_o_grupo"),
+        ({"channel_toolsets": {GROUP: ["memory"]}}, "gateway_sem_ferramentas_de_licencas"),
+        ({"channel_toolsets": {OTHER_GROUP: ["licencas"]}}, "gateway_sem_ferramentas_de_licencas"),
+        ({}, "gateway_sem_ferramentas_de_licencas"),
+        ({"require_mention": True, "channel_toolsets": {GROUP: ["licencas"]}}, "gateway_exige_mencao"),
+        ({"require_mention": True, "free_response_chats": [GROUP], "channel_toolsets": {GROUP: ["licencas"]}}, None),
+    ],
+)
+def test_gateway_readiness_reads_the_whatsapp_section(monkeypatch, whatsapp, expected):
+    import gateway.channel_scope as channel_scope
+
+    monkeypatch.setattr(channel_scope, "_last_section", channel_scope._UNSEEN)
+    for name in ("WHATSAPP_GROUP_POLICY", "WHATSAPP_REQUIRE_MENTION", "WHATSAPP_FREE_RESPONSE_CHATS"):
+        monkeypatch.delenv(name, raising=False)
+
+    assert lg.gateway_ready(GROUP, config={"model": {"default": "m"}, "whatsapp": whatsapp}) == expected
+
+
+def test_gateway_readiness_with_an_unreadable_config_blocks(monkeypatch):
+    import gateway.channel_scope as channel_scope
+
+    monkeypatch.setattr(channel_scope, "_last_section", channel_scope._UNSEEN)
+
+    assert lg.gateway_ready(GROUP, config={}) == "gateway_sem_ferramentas_de_licencas"
+    assert lg.gateway_ready(GROUP, config=None) == "gateway_sem_ferramentas_de_licencas"
 
 
 def test_nothing_is_claimed_when_the_bridge_account_cannot_see_the_group(world):
@@ -1380,6 +1459,7 @@ def _real_client_world(tmp_path):
             bridge=lambda: world.bridge,
             send=world._send,
             health=world._health,
+            gateway_ready=lambda group: None,
             now=clock,
             sleep=world._sleep,
         )

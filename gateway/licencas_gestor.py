@@ -387,6 +387,55 @@ async def bridge_send(bridge_url: str, chat_id: str, text: str) -> tuple[str, ..
     return tuple(ids)
 
 
+# ---------------------------------------------------------------- o gateway ouve este grupo?
+
+_READ_CONFIG: Final = object()
+
+
+def _as_set(value: object) -> set[str]:
+    if isinstance(value, str):
+        return {part.strip() for part in value.split(",") if part.strip()}
+    if isinstance(value, list | tuple | set):
+        return {str(part).strip() for part in value if str(part).strip()}
+    return set()
+
+
+def _truthy(value: object) -> bool:
+    return value.strip().lower() in {"true", "1", "yes", "on"} if isinstance(value, str) else bool(value)
+
+
+def gateway_ready(group_jid: str, *, config: object = _READ_CONFIG) -> str | None:
+    """Motivo pelo qual o gateway não trataria as respostas deste grupo; ``None`` = pronto.
+
+    Cobrar sem que o agente ouça a resposta deixaria a cobrança sem saída. Lê a seção
+    ``whatsapp:`` do ``config.yaml`` (e os mesmos espelhos de ambiente que o adaptador lê).
+    """
+    from gateway.channel_scope import resolve_channel_toolsets
+
+    if config is _READ_CONFIG:
+        from hermes_cli.config import read_raw_config
+
+        config = read_raw_config()
+    toolsets = resolve_channel_toolsets(config, "whatsapp", "group", group_jid)
+    if not toolsets or "licencas" not in toolsets:
+        return "gateway_sem_ferramentas_de_licencas"
+    section = config.get("whatsapp") if isinstance(config, Mapping) else None
+    whatsapp: Mapping[str, object] = section if isinstance(section, Mapping) else {}
+    policy = str(whatsapp.get("group_policy") or os.getenv("WHATSAPP_GROUP_POLICY", "open")).strip().lower()
+    if policy == "disabled" or (policy == "allowlist" and group_jid not in _as_set(whatsapp.get("group_allow_from"))):
+        return "gateway_nao_atende_o_grupo"
+    mention = whatsapp.get("require_mention")
+    if mention is None:
+        mention = os.getenv("WHATSAPP_REQUIRE_MENTION", "false")
+    free = whatsapp.get("free_response_chats")
+    if free is None:
+        free = os.getenv("WHATSAPP_FREE_RESPONSE_CHATS", "")
+    if _truthy(mention) and group_jid not in _as_set(free):
+        # Só mensagens que citam ou mencionam o Hermes chegariam: a resposta à pergunta dele se perderia.
+        return "gateway_exige_mencao"
+    return None
+
+
 # ---------------------------------------------------------------- o gestor
 
 
@@ -418,6 +467,7 @@ class Gestor:
         bridge: Callable[[], Any] | None = None,
         send: Callable[[str, str, str], Awaitable[tuple[str, ...] | None]] = bridge_send,
         health: Callable[[str], Awaitable[Mapping[str, object] | None]] = bridge_health,
+        gateway_ready: Callable[[str], str | None] = gateway_ready,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
@@ -428,6 +478,7 @@ class Gestor:
         self._bridge = bridge or (lambda: lb.DurableBridge(config))
         self._send = send
         self._health = health
+        self._gateway_ready = gateway_ready
         self._now = now
         self._sleep = sleep
 
@@ -568,17 +619,24 @@ class Gestor:
 
         others = other_messages_from(message)
         found = subject(message)
+        # Quando a conversa desta pessoa mudou de assunto pela última vez sem deixar uma cobrança em
+        # aberto (ela respondeu outra, ou mandou algo ambíguo). Cobrança mais antiga que isso não é
+        # retomada por uma mensagem que não aponta para nada.
+        subject_closed_at: datetime | None = None
         if found is None:
             for earlier in others:
                 age = now - earlier.received_at
                 if earlier.received_at > message.received_at or age > CONVERSATION_MAX_AGE:
                     continue
                 anchor = subject(earlier)
-                if anchor is None or anchor is _AMBIGUOUS or not unanswered(anchor):
+                if anchor is None:
                     continue
-                if anchor.quote_message_id is not None and age > UNKNOWN_QUOTE_MAX_AGE:
+                if anchor.quote_message_id is not None and anchor.token is None and age > UNKNOWN_QUOTE_MAX_AGE:
                     continue
-                found = anchor
+                if anchor is _AMBIGUOUS or not unanswered(anchor):
+                    subject_closed_at = earlier.received_at
+                else:
+                    found = anchor
                 break
         if codigo is not None:
             given = lc.ReplyCorrelation(quote_message_id=None, token=codigo)
@@ -590,17 +648,22 @@ class Gestor:
                 )
             found = found if found is not None else given
         if found is None:
+            ambiguous = GestorError(
+                "cobranca_ambigua",
+                "Não dá para saber a qual cobrança a pessoa se refere. Peça para ela responder citando a "
+                "mensagem da cobrança, ou use licencas_cobrancas_abertas e informe o código.",
+            )
             open_charges = self._open_charges(charges)
-            if len(open_charges) == 1:
-                found = lc.ReplyCorrelation(quote_message_id=None, token=open_charges[0].get("token"))
-            elif not open_charges:
+            if subject_closed_at is not None and open_charges:
+                closed = _micros(subject_closed_at)
+                open_charges = [c for c in open_charges if str(c.get("sent_at", "")) > closed]
+                if not open_charges:
+                    raise ambiguous
+            if not open_charges:
                 raise GestorError("sem_cobranca_aberta", "Não há cobrança enviada aguardando resposta.")
-            else:
-                raise GestorError(
-                    "cobranca_ambigua",
-                    "Há mais de uma cobrança aguardando resposta. Peça para a pessoa responder citando a "
-                    "mensagem da cobrança, ou use licencas_cobrancas_abertas e informe o código.",
-                )
+            if len(open_charges) > 1:
+                raise ambiguous
+            found = lc.ReplyCorrelation(quote_message_id=None, token=open_charges[0].get("token"))
         # Mensagens que chegam enquanto o agente está ocupado são juntadas à primeira e viram um turno
         # só, com o id da primeira. Se uma mensagem POSTERIOR aponta para outra cobrança ainda sem
         # resposta, não dá para saber qual o modelo está registrando: nenhuma é gravada. Uma nova
@@ -844,6 +907,9 @@ class Gestor:
         if licencas_followup.blocks_outbound(self._group):
             # O grupo ainda está sob a guarda do conector: o agente não ouviria as respostas.
             return "grupo_sob_guarda"
+        not_ready = self._gateway_ready(self._group)
+        if not_ready is not None:
+            return not_ready
         health = await self._health(self._config.bridge_url)
         if health is None or health.get("status") != "connected":
             return "bridge_desconectada"
