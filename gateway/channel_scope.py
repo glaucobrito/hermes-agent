@@ -87,3 +87,23 @@ def resolve_channel_toolsets(
         if name in _WILDCARD_TOOLSETS:
             return [NO_TOOLS_TOOLSET]
     return list(entry)
+
+
+def keep_turn_in_hermes(turn_route: dict) -> dict:
+    """Route for a scoped group's turn: always Hermes' own loop.
+
+    The ``codex_app_server`` runtime hands the whole turn to a Codex
+    subprocess with its own terminal and file tools; that subprocess never sees
+    the group's toolsets or rules. Same credentials, Responses API instead,
+    which is what the background review fork already does.
+    """
+    runtime = turn_route.get("runtime") or {}
+    if runtime.get("api_mode") != "codex_app_server":
+        return turn_route
+    kept = dict(turn_route, runtime=dict(runtime, api_mode="codex_responses"))
+    signature = turn_route.get("signature")
+    if isinstance(signature, tuple):
+        kept["signature"] = tuple(
+            "codex_responses" if part == "codex_app_server" else part for part in signature
+        )
+    return kept

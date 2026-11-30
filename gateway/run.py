@@ -11422,6 +11422,9 @@ class GatewayRunner:
             self._reasoning_config = reasoning_config
             self._service_tier = self._load_service_tier()
             turn_route = self._resolve_turn_agent_config(prompt, model, runtime_kwargs)
+            if _scoped_toolsets is not None:
+                from gateway.channel_scope import keep_turn_in_hermes
+                turn_route = keep_turn_in_hermes(turn_route)
 
             # Enrich the prompt with image descriptions so the background
             # agent can see user-attached images (same as the main flow).
@@ -15453,8 +15456,19 @@ class GatewayRunner:
         This is run in a thread pool to not block the event loop.
         Supports interruption via new messages.
         """
+        user_config = _load_gateway_config()
+        platform_key = _platform_config_key(source.platform)
+
+        from gateway.channel_scope import keep_turn_in_hermes, resolve_channel_toolsets
+        # A scoped WhatsApp group gets its own toolsets, never the platform's.
+        _scoped_toolsets = resolve_channel_toolsets(
+            user_config, platform_key, source.chat_type, source.chat_id
+        )
+
         # ---- Proxy mode: delegate to remote API server ----
-        if self._get_proxy_url():
+        # Not for a scoped group: the remote agent knows nothing of the
+        # group's toolsets, memory or rules, so that turn runs here.
+        if _scoped_toolsets is None and self._get_proxy_url():
             return await self._run_agent_via_proxy(
                 message=message,
                 context_prompt=context_prompt,
@@ -15474,15 +15488,7 @@ class GatewayRunner:
                 return True
             return self._is_session_run_current(session_key, run_generation)
         
-        user_config = _load_gateway_config()
-        platform_key = _platform_config_key(source.platform)
-
         from hermes_cli.tools_config import _get_platform_tools
-        from gateway.channel_scope import resolve_channel_toolsets
-        # A scoped WhatsApp group gets its own toolsets, never the platform's.
-        _scoped_toolsets = resolve_channel_toolsets(
-            user_config, platform_key, source.chat_type, source.chat_id
-        )
         enabled_toolsets = sorted(
             _scoped_toolsets
             if _scoped_toolsets is not None
@@ -16293,6 +16299,8 @@ class GatewayRunner:
                 )
 
             turn_route = self._resolve_turn_agent_config(message, model, runtime_kwargs)
+            if _scoped_toolsets is not None:
+                turn_route = keep_turn_in_hermes(turn_route)
 
             # Check agent cache — reuse the AIAgent from the previous message
             # in this session to preserve the frozen system prompt and tool

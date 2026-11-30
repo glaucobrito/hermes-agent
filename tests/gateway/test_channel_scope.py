@@ -398,3 +398,86 @@ async def test_background_command_forwards_the_chat_rules():
 
     assert seen["prompt"] == "resuma"
     assert seen["channel_prompt"] == "Só Licenças."
+
+
+# --- runtimes that would run the turn outside Hermes' own loop --------------------
+
+
+def test_scoped_turn_leaves_the_codex_subprocess_runtime():
+    from gateway.channel_scope import keep_turn_in_hermes
+
+    route = {
+        "model": "m",
+        "runtime": {"provider": "openai-codex", "base_url": "u", "api_mode": "codex_app_server", "api_key": "k"},
+        "signature": ("m", "openai-codex", "u", "codex_app_server", None, ()),
+        "request_overrides": {},
+    }
+
+    kept = keep_turn_in_hermes(route)
+
+    assert kept["runtime"]["api_mode"] == "codex_responses"
+    assert kept["signature"] == ("m", "openai-codex", "u", "codex_responses", None, ())
+    assert kept["runtime"]["api_key"] == "k" and kept["model"] == "m"
+    assert route["runtime"]["api_mode"] == "codex_app_server", "the caller's route is not mutated"
+
+
+@pytest.mark.parametrize("api_mode", ["codex_responses", "chat_completions", "anthropic_messages", None])
+def test_other_runtimes_are_left_alone(api_mode):
+    from gateway.channel_scope import keep_turn_in_hermes
+
+    route = {"model": "m", "runtime": {"api_mode": api_mode}, "signature": ("m", None, None, api_mode, None, ())}
+
+    assert keep_turn_in_hermes(route) is route
+
+
+@pytest.fixture
+def codex_subprocess_runtime(gateway_home, monkeypatch):
+    monkeypatch.setattr(
+        gateway_run,
+        "_resolve_runtime_agent_kwargs",
+        lambda: {
+            "provider": "openai-codex",
+            "api_mode": "codex_app_server",
+            "base_url": "https://chatgpt.com/backend-api/codex",
+            "api_key": "test-key",
+        },
+    )
+    return gateway_home
+
+
+def test_gateway_never_hands_a_scoped_group_to_the_codex_subprocess(codex_subprocess_runtime):
+    assert _run("group", GROUP, "s-group")["kwargs"]["api_mode"] == "codex_responses"
+    assert _run("group", OTHER_GROUP, "s-other")["kwargs"]["api_mode"] == "codex_responses"
+    assert _run("dm", DM, "s-dm")["kwargs"]["api_mode"] == "codex_app_server"
+
+
+def test_background_task_never_hands_a_scoped_group_to_the_codex_subprocess(codex_subprocess_runtime):
+    assert _background("group", GROUP, "bg-group")["kwargs"]["api_mode"] == "codex_responses"
+    assert _background("dm", DM, "bg-dm")["kwargs"]["api_mode"] == "codex_app_server"
+
+
+def test_proxy_mode_does_not_take_a_scoped_group(gateway_home, monkeypatch):
+    monkeypatch.setenv("GATEWAY_PROXY_URL", "http://remote.invalid:8642")
+    proxied = []
+
+    async def fake_proxy(self, **kwargs):
+        proxied.append(kwargs["source"].chat_id)
+        return {"final_response": "ok", "messages": [], "api_calls": 1}
+
+    monkeypatch.setattr(gateway_run.GatewayRunner, "_run_agent_via_proxy", fake_proxy)
+
+    group = _run("group", GROUP, "s-group")
+    assert proxied == []
+    assert group["kwargs"]["enabled_toolsets"] == ["memory"]
+    assert group["memory_dir"] == gateway_home / "memories" / "groups" / "120363433458879409"
+
+    built_before = len(_CapturingAgent.inits)
+    source = SessionSource(platform=Platform.WHATSAPP, chat_id=DM, chat_name="chat", chat_type="dm", user_id=DM)
+    asyncio.run(
+        _runner()._run_agent(
+            message="ping", context_prompt="", history=[], source=source,
+            session_id="s-dm", session_key="agent:main:whatsapp:dm:" + DM,
+        )
+    )
+    assert proxied == [DM]
+    assert len(_CapturingAgent.inits) == built_before
