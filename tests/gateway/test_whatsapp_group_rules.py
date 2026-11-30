@@ -241,3 +241,17 @@ async def test_ordinary_replies_and_chats_without_rules_are_sent_as_before():
     assert (await adapter.send("5511999990000@s.whatsapp.net", "[SILENT]")).success is True
 
     assert adapter._http_session.post.call_count == 4
+
+
+@pytest.mark.asyncio
+async def test_messages_the_bot_sends_to_a_group_are_remembered_as_its_own():
+    import gateway.licencas_gestor as lg
+
+    lg._bot_messages.clear()
+    adapter = _sending_adapter({})
+
+    await adapter.send(GROUP, "Daqui quantos dias posso retornar para cobrar sobre esse tema?")
+    await adapter.send("5511999990000@s.whatsapp.net", "oi")
+
+    assert lg.is_bot_message(GROUP, "3EB0OUT0000000000001") is True
+    assert len(lg._bot_messages) == 1

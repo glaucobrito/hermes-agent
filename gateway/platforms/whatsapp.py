@@ -921,6 +921,12 @@ class WhatsAppAdapter(BasePlatformAdapter):
                     if resp.status == 200:
                         data = await resp.json()
                         last_message_id = data.get("messageId")
+                        try:
+                            # A reply that quotes one of these is a continuation, not a new subject.
+                            from gateway import licencas_gestor
+                            licencas_gestor.remember_bot_message(chat_id, last_message_id)
+                        except Exception:
+                            pass
                     else:
                         error = await resp.text()
                         return SendResult(success=False, error=error)

@@ -80,8 +80,8 @@ JOURNAL_KEEP: Final = 200
 OPEN_CHARGE_MAX_AGE: Final = timedelta(days=30)
 #: Até quando uma mensagem anterior da mesma pessoa ainda diz de que cobrança ela está falando.
 CONVERSATION_MAX_AGE: Final = timedelta(hours=24)
-#: Citações que o diário não conhece e que o Portal é chamado a reconhecer, por registro.
-MAX_UNKNOWN_QUOTES: Final = 2
+#: Uma citação que o diário não conhece só conduz a conversa enquanto a troca está em curso.
+UNKNOWN_QUOTE_MAX_AGE: Final = timedelta(minutes=30)
 PENDING_MAX_AGE: Final = timedelta(days=7)
 #: Recusas do recibo que nenhuma correção faz passar (as demais ficam pendentes).
 _CONFIRM_TERMINAL: Final = frozenset({"receipt_conflict", "fence_stale", "intent_missing"})
@@ -165,6 +165,25 @@ def remember_group_message(data: Mapping[str, object]) -> None:
 def recent_message(chat_id: str, message_id: str) -> GroupMessage | None:
     with _recent_lock:
         return _recent.get((chat_id, message_id))
+
+
+_bot_messages: OrderedDict[tuple[str, str], None] = OrderedDict()
+
+
+def remember_bot_message(chat_id: object, message_id: object) -> None:
+    """Chamado pelo adaptador quando o próprio Hermes envia uma mensagem a um grupo. Sem E/S."""
+    if not (isinstance(chat_id, str) and chat_id.endswith("@g.us") and isinstance(message_id, str)):
+        return
+    with _recent_lock:
+        _bot_messages[(chat_id, message_id)] = None
+        _bot_messages.move_to_end((chat_id, message_id))
+        while len(_bot_messages) > RECENT_MESSAGES:
+            _bot_messages.popitem(last=False)
+
+
+def is_bot_message(chat_id: str, message_id: str) -> bool:
+    with _recent_lock:
+        return (chat_id, message_id) in _bot_messages
 
 
 def _person(jid: str) -> str:
@@ -463,49 +482,45 @@ class Gestor:
 
     # ------------------------------------------------------------ registrar
 
-    def _correlations(self, message: GroupMessage, codigo: str | None) -> list[lc.ReplyCorrelation]:
-        """A que cobrança esta mensagem responde: candidatas, da mais certa para a menos certa.
+    def _correlation(self, message: GroupMessage, codigo: str | None) -> lc.ReplyCorrelation:
+        """A que cobrança esta mensagem responde. Só o transporte e o diário decidem; o Portal confere.
 
-        Só o transporte e o diário decidem. O Portal tem a palavra final: a candidata seguinte só é
-        tentada quando ele não reconhece a anterior. Uma citação que o diário não conhece pode ser
-        uma cobrança anterior a ele (o Portal reconhece) ou a pergunta do próprio Hermes (não
-        reconhece, e vale a cobrança de que a pessoa vinha falando).
+        Cada mensagem aponta, sozinha, para no máximo um assunto: a cobrança citada ou cujo código
+        ela traz. Citar a pergunta do próprio Hermes, ou não citar nada, é continuar a conversa: vale
+        o assunto da mensagem anterior da mesma pessoa. Citar qualquer outra coisa pode ser uma
+        cobrança anterior a este diário; essa citação vai sozinha ao Portal e, se ele não a
+        reconhecer, nada é gravado: nunca se troca por outra cobrança.
         """
         if codigo is not None:
             if lc._PROMPT_TOKEN.fullmatch(codigo) is None:
                 raise GestorError("codigo_invalido", "O código da cobrança não tem o formato esperado.")
-            return [lc.ReplyCorrelation(quote_message_id=None, token=codigo)]
+            return lc.ReplyCorrelation(quote_message_id=None, token=codigo)
         charges = self._journal.snapshot()["charges"]
         by_message = {mid: charge for charge in charges for mid in charge.get("message_ids", [])}
+        now = self._now()
 
-        def known(candidate: GroupMessage) -> lc.ReplyCorrelation | None:
-            charge = by_message.get(candidate.quote_id) if candidate.quote_id is not None else None
+        def subject(candidate: GroupMessage) -> lc.ReplyCorrelation | None:
+            quote = candidate.quote_id
+            charge = by_message.get(quote) if quote is not None else None
             if charge is not None:
-                quote = candidate.quote_id if candidate is message else None
-                return lc.ReplyCorrelation(quote_message_id=quote, token=charge.get("token"))
+                own_quote = quote if candidate is message else None
+                return lc.ReplyCorrelation(quote_message_id=own_quote, token=charge.get("token"))
             codes = rp.extract_codes(candidate.text)
-            return lc.ReplyCorrelation(quote_message_id=None, token=codes[0]) if len(codes) == 1 else None
+            if len(codes) == 1:
+                return lc.ReplyCorrelation(quote_message_id=None, token=codes[0])
+            if quote is None or is_bot_message(candidate.chat_id, quote):
+                return None
+            if candidate is not message and now - candidate.received_at > UNKNOWN_QUOTE_MAX_AGE:
+                return None
+            return lc.ReplyCorrelation(quote_message_id=quote, token=None)
 
-        certain = known(message)
-        if certain is not None:
-            return [certain]
-        unknown_quotes = [message.quote_id] if message.quote_id is not None else []
-        anchor: lc.ReplyCorrelation | None = None
-        for earlier in earlier_messages_from(message, since=self._now() - CONVERSATION_MAX_AGE):
-            anchor = known(earlier)
-            if anchor is not None:
-                break
-            if earlier.quote_id is not None and earlier.quote_id not in unknown_quotes:
-                unknown_quotes.append(earlier.quote_id)
-        quotes = [lc.ReplyCorrelation(quote_message_id=q, token=None) for q in unknown_quotes[:MAX_UNKNOWN_QUOTES]]
-        if anchor is not None:
-            # A citação desta mensagem primeiro; o que a pessoa vinha respondendo logo depois.
-            return [*quotes[:1], anchor, *quotes[1:]]
+        for candidate in (message, *earlier_messages_from(message, since=now - CONVERSATION_MAX_AGE)):
+            found = subject(candidate)
+            if found is not None:
+                return found
         open_charges = self._open_charges(charges)
         if len(open_charges) == 1:
-            return [*quotes, lc.ReplyCorrelation(quote_message_id=None, token=open_charges[0].get("token"))]
-        if quotes:
-            return quotes
+            return lc.ReplyCorrelation(quote_message_id=None, token=open_charges[0].get("token"))
         if not open_charges:
             raise GestorError("sem_cobranca_aberta", "Não há cobrança enviada aguardando resposta.")
         raise GestorError(
@@ -562,44 +577,43 @@ class Gestor:
         if situacao is not None and situacao not in SITUACOES:
             raise GestorError("situacao_invalida", "Situação fora da lista: " + ", ".join(SITUACOES) + ".")
         due_at = self._due_at(retorno_em_dias, data_retorno)
-        candidates = self._correlations(message, codigo)
-        patch = lc.ReplyPatch(
-            operational_status=SITUACOES[situacao] if situacao is not None else lc.UNSET,
-            blocker_summary=resumo,
-            next_contact=lc.NextContactSchedule(due_at=due_at, timezone=rp.TIMEZONE)
-            if due_at is not None
-            else lc.UNSET,
+        correlation = self._correlation(message, codigo)
+        disposition = lc.ApplyReply(
+            correlation=correlation,
+            patch=lc.ReplyPatch(
+                operational_status=SITUACOES[situacao] if situacao is not None else lc.UNSET,
+                blocker_summary=resumo,
+                next_contact=lc.NextContactSchedule(due_at=due_at, timezone=rp.TIMEZONE)
+                if due_at is not None
+                else lc.UNSET,
+            ),
         )
-        receipt: object = None
-        used = candidates[0]
         async with self._open() as (portal, bridge):
             try:
                 await self._ingest(portal, bridge, message)
-                for position, correlation in enumerate(candidates):
-                    used = correlation
-                    disposition = lc.ApplyReply(correlation=correlation, patch=patch)
 
-                    async def apply(disposition: lc.ApplyReply = disposition) -> object:
-                        return await portal.record_reply(await self._actor(bridge, message), disposition)
+                async def apply() -> object:
+                    return await portal.record_reply(await self._actor(bridge, message), disposition)
 
-                    try:
-                        receipt = await self._repeat(apply)
-                        break
-                    except lc.LicencasRejectedError as error:
-                        unrecognised = error.status == 400 and error.code == "invalid_correlation"
-                        if not unrecognised or position == len(candidates) - 1:
-                            raise
-                        _note("correlation_not_recognised", position=position)
+                receipt = await self._repeat(apply)
             except lc.LicencasRejectedError as error:
                 raise await self._refused(portal, bridge, message, error) from None
+            except lc.LicencasOutcomeUnknownError as error:
+                # O pedido pode ter chegado e sido gravado: dizer "nada foi gravado" seria palpite.
+                _note("registrar_unknown", code=error.code)
+                raise GestorError(
+                    "resultado_incerto",
+                    "O Portal não confirmou se gravou a resposta. Peça para conferirem no Portal antes de "
+                    "tentar de novo.",
+                ) from None
             except lc.LicencasError as error:
                 _note("registrar_failed", code=error.code)
                 raise GestorError("portal_indisponivel", "O Portal não respondeu. Nada foi gravado.") from None
         if not isinstance(receipt, lc.AppliedReceipt):
             raise GestorError("portal_resposta", "O Portal devolveu uma resposta inesperada.")
-        if used.token is not None:
+        if correlation.token is not None:
             with contextlib.suppress(GestorError, OSError):
-                self._journal.mark_answered(used.token, _micros(self._now()))
+                self._journal.mark_answered(correlation.token, _micros(self._now()))
         scheduled = receipt.current_next_contact
         _note("registrado", outcome=receipt.outcome.value, agenda=receipt.agenda_effect.value)
         return {

@@ -387,8 +387,10 @@ def _seen(text, *, quote=None, sender=ANA, message_id, minutes_ago=1, chat=GROUP
 @pytest.fixture(autouse=True)
 def _fresh_conversation():
     lg._recent.clear()
+    lg._bot_messages.clear()
     yield
     lg._recent.clear()
+    lg._bot_messages.clear()
 
 
 BOT_QUESTION = "3EB0BOTQUESTION00001"
@@ -410,24 +412,28 @@ def test_follow_up_goes_to_the_charge_this_person_was_answering(world):
     assert world.portal.calls[1][2].correlation == lc.ReplyCorrelation(quote_message_id=None, token=OTHER_TOKEN)
 
 
-def test_reply_quoting_the_bots_question_falls_back_to_the_conversation(world):
-    """People answer "15 dias" by replying to the question, whose id is not a charge."""
+def test_reply_quoting_the_bots_question_continues_the_persons_conversation(world):
+    """People answer "15 dias" by replying to the question the bot asked."""
     world.charge_sent()
     world.charge_sent(OTHER_TOKEN, "3EB0CHARGE0000000002")
     _seen("estou vendo", quote="3EB0CHARGE0000000002", message_id="3EB0REPLY00000000001", minutes_ago=5)
-    world.portal.fail["record"] = [rejected(400, "invalid_correlation")]
+    lg.remember_bot_message(GROUP, BOT_QUESTION)
 
-    result = run(world.gestor().registrar(
+    run(world.gestor().registrar(
         message("15 dias", quote=BOT_QUESTION, message_id="3EB0REPLY00000000002"), resumo="Vendo.", retorno_em_dias=15,
     ))
 
     tried = [c[2].correlation for c in world.portal.calls if c[0] == "record"]
-    assert tried == [
-        lc.ReplyCorrelation(quote_message_id=BOT_QUESTION, token=None),
-        lc.ReplyCorrelation(quote_message_id=None, token=OTHER_TOKEN),
-    ]
-    assert result["registrado"] is True
-    assert world.portal.ops().count("ingest") == 1
+    assert tried == [lc.ReplyCorrelation(quote_message_id=None, token=OTHER_TOKEN)]
+
+
+def test_reply_quoting_the_bots_question_with_one_open_charge(world):
+    world.charge_sent()
+    lg.remember_bot_message(GROUP, BOT_QUESTION)
+
+    run(world.gestor().registrar(message("15 dias", quote=BOT_QUESTION), resumo="Vendo.", retorno_em_dias=15))
+
+    assert world.portal.calls[1][2].correlation == lc.ReplyCorrelation(quote_message_id=None, token=TOKEN)
 
 
 def test_quote_the_journal_does_not_know_is_left_for_the_portal_to_decide(world):
@@ -442,25 +448,69 @@ def test_quote_the_journal_does_not_know_is_left_for_the_portal_to_decide(world)
     assert world.journal.snapshot()["charges"][0]["answered_at"] is None, "the newer charge was not touched"
 
 
-def test_quote_the_portal_rejects_falls_back_to_the_only_open_charge(world):
+def test_quote_the_portal_rejects_never_lands_on_another_charge(world):
+    """Quoting a colleague's message is not an answer to the only open charge."""
     world.charge_sent()
-    world.portal.fail["record"] = [rejected(400, "invalid_correlation")]
-
-    run(world.gestor().registrar(message(quote="3EB0SOMEONEELSE00001"), resumo="Em andamento."))
-
-    tried = [c[2].correlation for c in world.portal.calls if c[0] == "record"]
-    assert tried[-1] == lc.ReplyCorrelation(quote_message_id=None, token=TOKEN)
-    assert world.journal.snapshot()["charges"][0]["answered_at"] is not None
-
-
-def test_unrecognised_quote_with_nothing_else_to_try_is_refused_and_closed(world):
+    _seen("estou vendo", quote=CHARGE_ID, message_id="3EB0REPLY00000000001", minutes_ago=5)
     world.portal.fail["record"] = [rejected(400, "invalid_correlation")]
 
     with pytest.raises(lg.GestorError) as error:
-        run(world.gestor().registrar(message(quote="3EB0SOMEONEELSE00001"), resumo="Em andamento."))
+        run(world.gestor().registrar(
+            message(quote="3EB0SOMEONEELSE00001", message_id="3EB0REPLY00000000002"), resumo="Em andamento."
+        ))
 
     assert error.value.code == "cobranca_nao_identificada"
-    assert world.portal.calls[-1][2] == lc.NeedsClarification(lc.ClarificationReason.CORRELATION_INVALID)
+    tried = [c[2] for c in world.portal.calls if c[0] == "record"]
+    assert tried == [
+        lc.ApplyReply(
+            correlation=lc.ReplyCorrelation(quote_message_id="3EB0SOMEONEELSE00001", token=None),
+            patch=tried[0].patch,
+        ),
+        lc.NeedsClarification(lc.ClarificationReason.CORRELATION_INVALID),
+    ]
+    assert world.journal.snapshot()["charges"][0]["answered_at"] is None
+
+
+def test_follow_up_to_an_unknown_quote_offers_that_quote_and_nothing_else(world):
+    """Ana quoted a charge older than the journal, the bot asked for the days, Ana answers plainly."""
+    world.charge_sent(OTHER_TOKEN, "3EB0CHARGE0000000002")
+    old_charge = "3EB0OLDCONNECTOR0001"
+    _seen("estou vendo", quote=old_charge, message_id="3EB0REPLY00000000001", minutes_ago=5)
+
+    run(world.gestor().registrar(
+        message("15 dias", quote=None, message_id="3EB0REPLY00000000002"), resumo="Vendo.", retorno_em_dias=15,
+    ))
+
+    tried = [c[2].correlation for c in world.portal.calls if c[0] == "record"]
+    assert tried == [lc.ReplyCorrelation(quote_message_id=old_charge, token=None)]
+
+
+def test_an_old_unrelated_quote_does_not_hijack_a_later_plain_answer(world):
+    """Ana replied to a colleague in the morning; in the afternoon she answers the only charge."""
+    world.charge_sent()
+    _seen("valeu João", quote="3EB0SOMEONEELSE00001", message_id="3EB0REPLY00000000001", minutes_ago=4 * 60)
+
+    run(world.gestor().registrar(
+        message("já protocolei, cobra em 10 dias", quote=None, message_id="3EB0REPLY00000000002"),
+        resumo="Protocolado.", retorno_em_dias=10,
+    ))
+
+    assert world.portal.calls[1][2].correlation == lc.ReplyCorrelation(quote_message_id=None, token=TOKEN)
+
+
+def test_bot_messages_are_remembered_per_chat_and_bounded():
+    lg._bot_messages.clear()
+
+    lg.remember_bot_message(GROUP, BOT_QUESTION)
+    lg.remember_bot_message(GROUP, None)
+    lg.remember_bot_message(None, "x")
+
+    assert lg.is_bot_message(GROUP, BOT_QUESTION) is True
+    assert lg.is_bot_message(OTHER_GROUP, BOT_QUESTION) is False
+    for index in range(lg.RECENT_MESSAGES + 5):
+        lg.remember_bot_message(GROUP, f"3EB0BOT{index:013d}")
+    assert len(lg._bot_messages) == lg.RECENT_MESSAGES
+    assert lg.is_bot_message(GROUP, BOT_QUESTION) is False
 
 
 def test_conversation_older_than_a_day_or_from_someone_else_is_not_an_anchor(world):
@@ -573,6 +623,20 @@ def test_portal_refusal_is_reported_and_the_capture_is_closed(world, refusal, co
     closing = [c[2] for c in world.portal.calls[2:] if c[0] == "record"]
     assert closing == ([lc.NeedsClarification(closes_as)] if closes_as else [])
     assert world.journal.snapshot()["charges"][0]["answered_at"] is None
+
+
+def test_write_whose_answer_never_arrived_is_reported_as_uncertain(world):
+    """The Portal may have saved it: saying "nothing was recorded" would be a guess."""
+    world.charge_sent()
+    world.portal.fail["record"] = [
+        lc.LicencasOutcomeUnknownError(operation="recordReply", request_id=None, status=None, code="timeout")
+    ]
+
+    with pytest.raises(lg.GestorError) as error:
+        run(world.gestor().registrar(message(), resumo="Em andamento."))
+
+    assert error.value.code == "resultado_incerto"
+    assert "Nada foi gravado" not in error.value.detail
 
 
 def test_portal_outage_records_nothing_and_says_so(world):
