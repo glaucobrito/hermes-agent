@@ -691,6 +691,42 @@ def test_replies_to_different_charges_in_a_burst_are_not_recorded_blindly(world)
     assert world.portal.calls == []
 
 
+def test_burst_is_detected_across_the_two_ids_of_the_same_person(world, monkeypatch):
+    """The gateway puts a phone JID and its LID in one session; the burst check must see one person."""
+    world.charge_sent()
+    world.charge_sent(OTHER_TOKEN, "3EB0CHARGE0000000002")
+    lid = "267383306489914@lid"
+    monkeypatch.setattr(
+        lg, "canonical_whatsapp_identifier", lambda jid: "5527990000052" if jid in (ANA, lid) else jid.split("@")[0]
+    )
+    first = _seen("o primeiro está ok", quote=CHARGE_ID, message_id="3EB0REPLY00000000001", minutes_ago=1)
+    _seen("o segundo na prefeitura", quote="3EB0CHARGE0000000002", sender=lid,
+          message_id="3EB0REPLY00000000002", minutes_ago=0)
+
+    with pytest.raises(lg.GestorError) as error:
+        run(world.gestor().registrar(first, resumo="Ok.", retorno_em_dias=10))
+
+    assert error.value.code == "respostas_em_sequencia"
+    assert world.portal.calls == []
+
+
+def test_a_later_message_that_is_itself_ambiguous_blocks_the_burst(world):
+    """It quotes charge B and carries the code of another: it is not a plain continuation of A."""
+    world.charge_sent()
+    world.charge_sent(OTHER_TOKEN, "3EB0CHARGE0000000002")
+    third = "c3" * 20
+    world.charge_sent(third, "3EB0CHARGE0000000003")
+    first = _seen("o primeiro está ok", quote=CHARGE_ID, message_id="3EB0REPLY00000000001", minutes_ago=1)
+    _seen(f"e esta {third} em 20 dias", quote="3EB0CHARGE0000000002", message_id="3EB0REPLY00000000002",
+          minutes_ago=0)
+
+    with pytest.raises(lg.GestorError) as error:
+        run(world.gestor().registrar(first, resumo="Ok.", retorno_em_dias=10))
+
+    assert error.value.code == "respostas_em_sequencia"
+    assert world.portal.calls == []
+
+
 def test_burst_about_the_same_charge_or_an_answered_one_is_fine(world):
     world.charge_sent()
     world.charge_sent(OTHER_TOKEN, "3EB0CHARGE0000000002")

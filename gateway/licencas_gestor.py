@@ -46,6 +46,7 @@ from gateway import licencas_followup
 from gateway import licencas_inbound as li
 from gateway import licencas_messages as msg
 from gateway import licencas_reply_parser as rp
+from gateway.whatsapp_identity import canonical_whatsapp_identifier
 
 logger = logging.getLogger(__name__)
 
@@ -85,6 +86,8 @@ UNKNOWN_QUOTE_MAX_AGE: Final = timedelta(minutes=30)
 #: Mensagens da mesma pessoa tão próximas que podem ter chegado ao modelo num turno só.
 BURST_WINDOW: Final = timedelta(minutes=10)
 PENDING_MAX_AGE: Final = timedelta(days=7)
+#: Uma mensagem anterior ou posterior que aponta para mais de uma cobrança: nem assunto, nem continuação.
+_AMBIGUOUS: Final = lc.ReplyCorrelation(quote_message_id=None, token=None)
 #: Recusas do recibo que nenhuma correção faz passar (as demais ficam pendentes).
 _CONFIRM_TERMINAL: Final = frozenset({"receipt_conflict", "fence_stale", "intent_missing"})
 _ZONE: Final = ZoneInfo(rp.TIMEZONE)
@@ -209,7 +212,13 @@ def _release_registration(message: GroupMessage) -> None:
 
 
 def _person(jid: str) -> str:
-    """O mesmo participante com ou sem sufixo de dispositivo."""
+    """A mesma identidade que o gateway usa para a sessão: número e LID da mesma pessoa são um só."""
+    try:
+        canonical = canonical_whatsapp_identifier(jid)
+    except Exception:
+        canonical = ""
+    if canonical:
+        return canonical
     user, _, domain = jid.partition("@")
     return f"{user.partition(':')[0]}@{domain}"
 
@@ -540,7 +549,7 @@ class Gestor:
                         "A mensagem aponta para mais de uma cobrança (citação e códigos diferentes). Peça uma "
                         "resposta por cobrança.",
                     )
-                return None
+                return _AMBIGUOUS
             if charge is not None:
                 return lc.ReplyCorrelation(quote_message_id=quote if current else None, token=charge.get("token"))
             if quote is not None and not is_bot_message(candidate.chat_id, quote):
@@ -565,7 +574,7 @@ class Gestor:
                 if earlier.received_at > message.received_at or age > CONVERSATION_MAX_AGE:
                     continue
                 anchor = subject(earlier)
-                if anchor is None or not unanswered(anchor):
+                if anchor is None or anchor is _AMBIGUOUS or not unanswered(anchor):
                     continue
                 if anchor.quote_message_id is not None and age > UNKNOWN_QUOTE_MAX_AGE:
                     continue
@@ -600,7 +609,7 @@ class Gestor:
             if not message.received_at < other.received_at <= message.received_at + BURST_WINDOW:
                 continue
             theirs = subject(other)
-            if theirs is None or same(theirs, found) or not unanswered(theirs):
+            if theirs is not _AMBIGUOUS and (theirs is None or same(theirs, found) or not unanswered(theirs)):
                 continue
             raise GestorError(
                 "respostas_em_sequencia",
