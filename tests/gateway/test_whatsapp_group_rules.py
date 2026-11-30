@@ -105,3 +105,57 @@ def test_config_yaml_channel_prompts_reach_the_adapter(monkeypatch, tmp_path):
     config = load_gateway_config()
 
     assert config.platforms[Platform.WHATSAPP].extra["channel_prompts"] == {GROUP: "Só Licenças.\n"}
+
+
+# --- who may talk in a group: WHATSAPP_GROUP_ALLOWED_CHATS ---------------------------
+
+
+def _authorizing_runner(monkeypatch, **env):
+    import gateway.run as gateway_run
+    from gateway.config import GatewayConfig
+
+    for name in (
+        "WHATSAPP_ALLOWED_USERS", "WHATSAPP_ALLOW_ALL_USERS", "WHATSAPP_GROUP_ALLOWED_CHATS",
+        "GATEWAY_ALLOWED_USERS", "GATEWAY_ALLOW_ALL_USERS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    return gateway_run.GatewayRunner(GatewayConfig())
+
+
+def _source(chat_type, chat_id, user_id):
+    from gateway.session import SessionSource
+
+    return SessionSource(
+        platform=Platform.WHATSAPP, chat_id=chat_id, chat_type=chat_type, user_id=user_id, user_name="x"
+    )
+
+
+OWNER = "5511999990000@s.whatsapp.net"
+COLLEAGUE = "5511888880000@s.whatsapp.net"
+
+
+def test_listed_group_admits_its_participants_and_nothing_else(monkeypatch):
+    runner = _authorizing_runner(
+        monkeypatch, WHATSAPP_ALLOWED_USERS="5511999990000", WHATSAPP_GROUP_ALLOWED_CHATS=GROUP
+    )
+
+    assert runner._is_user_authorized(_source("group", GROUP, COLLEAGUE)) is True
+    assert runner._is_user_authorized(_source("group", OTHER_GROUP, COLLEAGUE)) is False
+    assert runner._is_user_authorized(_source("dm", COLLEAGUE, COLLEAGUE)) is False
+
+
+def test_without_the_group_list_only_allowed_users_talk_in_groups(monkeypatch):
+    runner = _authorizing_runner(monkeypatch, WHATSAPP_ALLOWED_USERS="5511999990000")
+
+    assert runner._is_user_authorized(_source("group", GROUP, COLLEAGUE)) is False
+    assert runner._is_user_authorized(_source("group", GROUP, OWNER)) is True
+
+
+def test_group_list_wildcard_opens_nothing_on_whatsapp(monkeypatch):
+    runner = _authorizing_runner(
+        monkeypatch, WHATSAPP_ALLOWED_USERS="5511999990000", WHATSAPP_GROUP_ALLOWED_CHATS="*"
+    )
+
+    assert runner._is_user_authorized(_source("group", GROUP, COLLEAGUE)) is False

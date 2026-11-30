@@ -35,7 +35,7 @@ import { randomBytes } from 'crypto';
 import { execSync } from 'child_process';
 import { homedir, tmpdir } from 'os';
 import qrcode from 'qrcode-terminal';
-import { matchesAllowedUser, parseAllowedUsers } from './allowlist.js';
+import { isAllowedGroupChat, matchesAllowedUser, parseAllowedGroupChats, parseAllowedUsers } from './allowlist.js';
 import {
   createDurableTransport, getContextInfo, getMessageContent, installDurableRoutes, parseDurableConfig, routeUpsertBatch,
   scopeEvidenceFor,
@@ -62,6 +62,8 @@ const AUDIO_CACHE_DIR = path.join(process.env.HOME || '~', '.hermes', 'audio_cac
 const PAIR_ONLY = args.includes('--pair-only');
 const WHATSAPP_MODE = getArg('mode', process.env.WHATSAPP_MODE || 'self-chat'); // "bot" or "self-chat"
 const ALLOWED_USERS = parseAllowedUsers(process.env.WHATSAPP_ALLOWED_USERS || '');
+// Groups where every participant may talk to the gateway; DMs are untouched.
+const ALLOWED_GROUP_CHATS = parseAllowedGroupChats(process.env.WHATSAPP_GROUP_ALLOWED_CHATS || '');
 const DEFAULT_REPLY_PREFIX = '⚕ *Hermes Agent*\n────────────\n';
 const REPLY_PREFIX = process.env.WHATSAPP_REPLY_PREFIX === undefined
   ? DEFAULT_REPLY_PREFIX
@@ -349,7 +351,8 @@ async function startSocket() {
           } catch {}
           continue;
         }
-        if (!matchesAllowedUser(senderId, ALLOWED_USERS, SESSION_DIR)) {
+        if (!matchesAllowedUser(senderId, ALLOWED_USERS, SESSION_DIR)
+            && !isAllowedGroupChat(chatId, ALLOWED_GROUP_CHATS)) {
           try {
             console.log(JSON.stringify({
               event: 'ignored',

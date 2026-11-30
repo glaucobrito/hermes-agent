@@ -6147,6 +6147,23 @@ class GatewayRunner:
                     if "*" in allowed_group_ids or source.chat_id in allowed_group_ids:
                         return True
 
+        # WhatsApp: WHATSAPP_GROUP_ALLOWED_CHATS admits every participant of
+        # the listed groups (the bridge applies the same list). Exact group
+        # JIDs only, no wildcard; DMs stay behind WHATSAPP_ALLOWED_USERS.
+        if (
+            source.platform == Platform.WHATSAPP
+            and source.chat_type == "group"
+            and source.chat_id
+            and str(source.chat_id).endswith("@g.us")
+        ):
+            _wa_group_chats = {
+                cid.strip()
+                for cid in os.getenv("WHATSAPP_GROUP_ALLOWED_CHATS", "").split(",")
+                if cid.strip().endswith("@g.us")
+            }
+            if source.chat_id in _wa_group_chats:
+                return True
+
         if not user_id:
             return False
 

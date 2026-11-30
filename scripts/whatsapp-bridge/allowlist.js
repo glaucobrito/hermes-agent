@@ -86,3 +86,21 @@ export function matchesAllowedUser(senderId, allowedUsers, sessionDir) {
 
   return false;
 }
+
+// Groups whose every participant may talk to the gateway
+// (WHATSAPP_GROUP_ALLOWED_CHATS, comma-separated group JIDs). It only widens
+// group traffic: DMs stay behind WHATSAPP_ALLOWED_USERS. Exact JIDs only — a
+// wildcard or a non-group JID in the variable is dropped.
+export function parseAllowedGroupChats(rawValue) {
+  return new Set(
+    String(rawValue || '')
+      .split(',')
+      .map((value) => value.trim())
+      .filter((value) => /^[0-9-]{5,40}@g\.us$/.test(value))
+  );
+}
+
+export function isAllowedGroupChat(chatId, allowedGroupChats) {
+  if (!allowedGroupChats || allowedGroupChats.size === 0) return false;
+  return typeof chatId === 'string' && chatId.endsWith('@g.us') && allowedGroupChats.has(chatId);
+}

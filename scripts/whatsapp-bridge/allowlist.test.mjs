@@ -6,8 +6,10 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 
 import {
   expandWhatsAppIdentifiers,
+  isAllowedGroupChat,
   matchesAllowedUser,
   normalizeWhatsAppIdentifier,
+  parseAllowedGroupChats,
   parseAllowedUsers,
 } from './allowlist.js';
 
@@ -76,5 +78,32 @@ test('matchesAllowedUser rejects everyone when allowlist is empty (#8389)', () =
     assert.equal(matchesAllowedUser('19175395595@s.whatsapp.net', undefined, sessionDir), false);
   } finally {
     rmSync(sessionDir, { recursive: true, force: true });
+  }
+});
+
+test('group chat allowlist admits listed groups only, by exact JID', () => {
+  const groups = parseAllowedGroupChats(' 120363433458879409@g.us , 120363000000000001@g.us ,, ');
+
+  assert.equal(groups.size, 2);
+  assert.equal(isAllowedGroupChat('120363433458879409@g.us', groups), true);
+  assert.equal(isAllowedGroupChat('120363000000000001@g.us', groups), true);
+  assert.equal(isAllowedGroupChat('120363999999999999@g.us', groups), false);
+  assert.equal(isAllowedGroupChat('120363433458879409@G.US', groups), false);
+});
+
+test('group chat allowlist never admits DMs, wildcards or an empty list', () => {
+  // A DM JID or "*" in the variable is dropped: this list can only open groups.
+  const groups = parseAllowedGroupChats('*, 5511999990000@s.whatsapp.net, 267383306489914@lid, status@broadcast');
+  assert.equal(groups.size, 0);
+  assert.equal(isAllowedGroupChat('5511999990000@s.whatsapp.net', groups), false);
+  assert.equal(isAllowedGroupChat('120363433458879409@g.us', groups), false);
+
+  const listed = parseAllowedGroupChats('120363433458879409@g.us');
+  assert.equal(isAllowedGroupChat('5511999990000@s.whatsapp.net', listed), false);
+  assert.equal(isAllowedGroupChat('', listed), false);
+  assert.equal(isAllowedGroupChat(undefined, listed), false);
+
+  for (const empty of [parseAllowedGroupChats(''), parseAllowedGroupChats(undefined), null, undefined]) {
+    assert.equal(isAllowedGroupChat('120363433458879409@g.us', empty), false);
   }
 });
