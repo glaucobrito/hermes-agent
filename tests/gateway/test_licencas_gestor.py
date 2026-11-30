@@ -235,7 +235,7 @@ class World:
     def charge_sent(self, token: str = TOKEN, message_id: str = CHARGE_ID, days_ago: int = 0) -> None:
         sent_at = (self.clock() - timedelta(days=days_ago)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
         self.journal.settle(
-            "none",
+            f"seed-{message_id}",
             {"token": token, "message_ids": [message_id], "text": f"Cobrança {token[:4]}", "sent_at": sent_at,
              "answered_at": None},
         )
@@ -717,6 +717,53 @@ def test_journal_keeps_the_last_charges_and_private_permissions(world):
     assert len(charges) == lg.JOURNAL_KEEP and charges[-1]["token"] == f"{lg.JOURNAL_KEEP + 4:040x}"
     assert (directory.stat().st_mode & 0o777) == 0o700
     assert ((directory / "cobrancas.json").stat().st_mode & 0o777) == 0o600
+
+
+def test_journal_belongs_to_one_group_and_one_account(monkeypatch, tmp_path):
+    """Changing the configured group or account must not surface the old charges or receipts."""
+    import dataclasses
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    config = make_config()
+    other_group = dataclasses.replace(config, client=dataclasses.replace(config.client, group_jid=OTHER_GROUP))
+    other_instance = "5527990000042@s.whatsapp.net"
+    other_account = dataclasses.replace(
+        config,
+        client=dataclasses.replace(
+            config.client, instance_id=other_instance, account_binding_hash=lb.account_binding_hash(other_instance)
+        ),
+    )
+
+    directories = {lg.default_journal_dir(c) for c in (config, other_group, other_account)}
+
+    assert len(directories) == 3
+    assert lg.default_journal_dir(config) == lg.default_journal_dir(make_config())
+    assert all(d.parent == tmp_path / "licencas-gestor" for d in directories)
+    assert GROUP.split("@")[0] not in "".join(d.name for d in directories)
+
+    mine = lg.Gestor(config)
+    mine._journal.settle("none", {"token": TOKEN, "message_ids": [CHARGE_ID], "text": "x",
+                                  "sent_at": "2999-01-01T00:00:00.000000Z", "answered_at": None})
+    assert len(mine.cobrancas_abertas()) == 1
+    assert lg.Gestor(other_group).cobrancas_abertas() == []
+    assert lg.Gestor(other_account).cobrancas_abertas() == []
+
+
+def test_settling_the_same_receipt_twice_records_one_charge(world):
+    """Two overlapping runs can both confirm the same pending receipt."""
+    world.claim()
+    world.portal.fail["confirm"] = [unavailable()]
+    run(world.gestor().cobrar())
+    pending = world.journal.snapshot()["pending"][0]
+
+    first, second = world.gestor(), world.gestor()
+    run(first._confirm(world.portal, pending))
+    run(second._confirm(world.portal, pending))
+
+    journal = world.journal.snapshot()
+    assert journal["pending"] == []
+    assert len(journal["charges"]) == 1
+    assert len(world.gestor().cobrancas_abertas()) == 1
 
 
 def test_unreadable_journal_is_an_error_not_an_empty_list(world):

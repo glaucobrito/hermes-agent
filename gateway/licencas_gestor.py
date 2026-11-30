@@ -248,12 +248,13 @@ class Journal:
         self._change(lambda data: data["pending"].append(entry))
 
     def settle(self, attempt_id: str, charge: dict[str, Any] | None) -> None:
-        """Tira o recibo pendente; ``charge`` (se houver) entra como cobrança enviada."""
+        """Tira o recibo pendente; ``charge`` (se houver) entra como cobrança enviada, uma vez por tentativa."""
 
         def change(data: dict[str, list[dict[str, Any]]]) -> None:
             data["pending"] = [p for p in data["pending"] if p.get("attempt_id") != attempt_id]
-            if charge is not None:
-                data["charges"].append(charge)
+            known = any(c.get("attempt_id") == attempt_id for c in data["charges"])
+            if charge is not None and not known:
+                data["charges"].append({**charge, "attempt_id": attempt_id})
 
         self._change(change)
 
@@ -266,10 +267,12 @@ class Journal:
         self._change(change)
 
 
-def default_journal_dir() -> Path:
+def default_journal_dir(config: cc.ConnectorConfig) -> Path:
+    """Um diário por grupo e por conta: trocar um dos dois não expõe nem reaproveita o diário anterior."""
     from hermes_constants import get_hermes_home
 
-    return get_hermes_home() / "licencas-gestor"
+    scope = json.dumps(["licencas-gestor.v1", config.client.group_jid, config.client.account_binding_hash])
+    return get_hermes_home() / "licencas-gestor" / hashlib.sha256(scope.encode("utf-8")).hexdigest()[:24]
 
 
 # ---------------------------------------------------------------- transporte comum da bridge
@@ -337,7 +340,7 @@ class Gestor:
     ) -> None:
         self._config = config
         self._group = config.client.group_jid
-        self._journal = journal or Journal(default_journal_dir())
+        self._journal = journal or Journal(default_journal_dir(config))
         self._portal = portal or (lambda: lc.LicencasClient(config.client))
         self._bridge = bridge or (lambda: lb.DurableBridge(config))
         self._send = send
