@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from gateway.config import Platform, PlatformConfig
+from gateway.config import Platform, PlatformConfig, load_gateway_config
 
 GROUP = "120363433458879409@g.us"
 OTHER_GROUP = "120363000000000001@g.us"
@@ -88,3 +88,20 @@ async def test_malformed_or_blank_prompt_is_treated_as_absent(section):
 
     assert event is not None
     assert event.channel_prompt is None
+
+
+def test_config_yaml_channel_prompts_reach_the_adapter(monkeypatch, tmp_path):
+    hermes_home = tmp_path / ".hermes"
+    hermes_home.mkdir()
+    (hermes_home / "config.yaml").write_text(
+        "whatsapp:\n"
+        "  channel_prompts:\n"
+        f'    "{GROUP}": |\n'
+        "      Só Licenças.\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+
+    config = load_gateway_config()
+
+    assert config.platforms[Platform.WHATSAPP].extra["channel_prompts"] == {GROUP: "Só Licenças.\n"}
