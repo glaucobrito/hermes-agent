@@ -42,6 +42,7 @@ import httpx
 from gateway import licencas_bridge as lb
 from gateway import licencas_client as lc
 from gateway import licencas_connector_config as cc
+from gateway import licencas_followup
 from gateway import licencas_inbound as li
 from gateway import licencas_messages as msg
 from gateway import licencas_reply_parser as rp
@@ -77,6 +78,13 @@ QUERY_MAX_PAGES: Final = 10
 RECENT_MESSAGES: Final = 256
 JOURNAL_KEEP: Final = 200
 OPEN_CHARGE_MAX_AGE: Final = timedelta(days=30)
+#: Até quando uma mensagem anterior da mesma pessoa ainda diz de que cobrança ela está falando.
+CONVERSATION_MAX_AGE: Final = timedelta(hours=24)
+#: Citações que o diário não conhece e que o Portal é chamado a reconhecer, por registro.
+MAX_UNKNOWN_QUOTES: Final = 2
+PENDING_MAX_AGE: Final = timedelta(days=7)
+#: Recusas do recibo que nenhuma correção faz passar (as demais ficam pendentes).
+_CONFIRM_TERMINAL: Final = frozenset({"receipt_conflict", "fence_stale", "intent_missing"})
 _ZONE: Final = ZoneInfo(rp.TIMEZONE)
 
 
@@ -157,6 +165,27 @@ def remember_group_message(data: Mapping[str, object]) -> None:
 def recent_message(chat_id: str, message_id: str) -> GroupMessage | None:
     with _recent_lock:
         return _recent.get((chat_id, message_id))
+
+
+def _person(jid: str) -> str:
+    """O mesmo participante com ou sem sufixo de dispositivo."""
+    user, _, domain = jid.partition("@")
+    return f"{user.partition(':')[0]}@{domain}"
+
+
+def earlier_messages_from(message: GroupMessage, *, since: datetime) -> list[GroupMessage]:
+    """O que a mesma pessoa disse antes nesta conversa, da mais recente para a mais antiga."""
+    person = _person(message.sender_jid)
+    with _recent_lock:
+        candidates = list(_recent.values())
+    return [
+        other
+        for other in reversed(candidates)
+        if other.chat_id == message.chat_id
+        and other.message_id != message.message_id
+        and _person(other.sender_jid) == person
+        and since <= other.received_at <= message.received_at
+    ]
 
 
 # ---------------------------------------------------------------- configuração
@@ -434,25 +463,49 @@ class Gestor:
 
     # ------------------------------------------------------------ registrar
 
-    def _charge_for(self, message: GroupMessage, codigo: str | None) -> tuple[str | None, str | None]:
-        """``(citação, código)`` da cobrança respondida. Só o diário e o transporte decidem."""
-        charges = self._journal.snapshot()["charges"]
-        quoted = next(
-            (c for c in charges if message.quote_id is not None and message.quote_id in c.get("message_ids", [])),
-            None,
-        )
-        if quoted is not None:
-            return message.quote_id, quoted.get("token")
+    def _correlations(self, message: GroupMessage, codigo: str | None) -> list[lc.ReplyCorrelation]:
+        """A que cobrança esta mensagem responde: candidatas, da mais certa para a menos certa.
+
+        Só o transporte e o diário decidem. O Portal tem a palavra final: a candidata seguinte só é
+        tentada quando ele não reconhece a anterior. Uma citação que o diário não conhece pode ser
+        uma cobrança anterior a ele (o Portal reconhece) ou a pergunta do próprio Hermes (não
+        reconhece, e vale a cobrança de que a pessoa vinha falando).
+        """
         if codigo is not None:
             if lc._PROMPT_TOKEN.fullmatch(codigo) is None:
                 raise GestorError("codigo_invalido", "O código da cobrança não tem o formato esperado.")
-            return None, codigo
-        codes = rp.extract_codes(message.text)
-        if len(codes) == 1:
-            return None, codes[0]
+            return [lc.ReplyCorrelation(quote_message_id=None, token=codigo)]
+        charges = self._journal.snapshot()["charges"]
+        by_message = {mid: charge for charge in charges for mid in charge.get("message_ids", [])}
+
+        def known(candidate: GroupMessage) -> lc.ReplyCorrelation | None:
+            charge = by_message.get(candidate.quote_id) if candidate.quote_id is not None else None
+            if charge is not None:
+                quote = candidate.quote_id if candidate is message else None
+                return lc.ReplyCorrelation(quote_message_id=quote, token=charge.get("token"))
+            codes = rp.extract_codes(candidate.text)
+            return lc.ReplyCorrelation(quote_message_id=None, token=codes[0]) if len(codes) == 1 else None
+
+        certain = known(message)
+        if certain is not None:
+            return [certain]
+        unknown_quotes = [message.quote_id] if message.quote_id is not None else []
+        anchor: lc.ReplyCorrelation | None = None
+        for earlier in earlier_messages_from(message, since=self._now() - CONVERSATION_MAX_AGE):
+            anchor = known(earlier)
+            if anchor is not None:
+                break
+            if earlier.quote_id is not None and earlier.quote_id not in unknown_quotes:
+                unknown_quotes.append(earlier.quote_id)
+        quotes = [lc.ReplyCorrelation(quote_message_id=q, token=None) for q in unknown_quotes[:MAX_UNKNOWN_QUOTES]]
+        if anchor is not None:
+            # A citação desta mensagem primeiro; o que a pessoa vinha respondendo logo depois.
+            return [*quotes[:1], anchor, *quotes[1:]]
         open_charges = self._open_charges(charges)
         if len(open_charges) == 1:
-            return None, open_charges[0].get("token")
+            return [*quotes, lc.ReplyCorrelation(quote_message_id=None, token=open_charges[0].get("token"))]
+        if quotes:
+            return quotes
         if not open_charges:
             raise GestorError("sem_cobranca_aberta", "Não há cobrança enviada aguardando resposta.")
         raise GestorError(
@@ -509,25 +562,34 @@ class Gestor:
         if situacao is not None and situacao not in SITUACOES:
             raise GestorError("situacao_invalida", "Situação fora da lista: " + ", ".join(SITUACOES) + ".")
         due_at = self._due_at(retorno_em_dias, data_retorno)
-        quote, token = self._charge_for(message, codigo)
-        disposition = lc.ApplyReply(
-            correlation=lc.ReplyCorrelation(quote_message_id=quote, token=token),
-            patch=lc.ReplyPatch(
-                operational_status=SITUACOES[situacao] if situacao is not None else lc.UNSET,
-                blocker_summary=resumo,
-                next_contact=lc.NextContactSchedule(due_at=due_at, timezone=rp.TIMEZONE)
-                if due_at is not None
-                else lc.UNSET,
-            ),
+        candidates = self._correlations(message, codigo)
+        patch = lc.ReplyPatch(
+            operational_status=SITUACOES[situacao] if situacao is not None else lc.UNSET,
+            blocker_summary=resumo,
+            next_contact=lc.NextContactSchedule(due_at=due_at, timezone=rp.TIMEZONE)
+            if due_at is not None
+            else lc.UNSET,
         )
+        receipt: object = None
+        used = candidates[0]
         async with self._open() as (portal, bridge):
             try:
                 await self._ingest(portal, bridge, message)
+                for position, correlation in enumerate(candidates):
+                    used = correlation
+                    disposition = lc.ApplyReply(correlation=correlation, patch=patch)
 
-                async def apply() -> object:
-                    return await portal.record_reply(await self._actor(bridge, message), disposition)
+                    async def apply(disposition: lc.ApplyReply = disposition) -> object:
+                        return await portal.record_reply(await self._actor(bridge, message), disposition)
 
-                receipt = await self._repeat(apply)
+                    try:
+                        receipt = await self._repeat(apply)
+                        break
+                    except lc.LicencasRejectedError as error:
+                        unrecognised = error.status == 400 and error.code == "invalid_correlation"
+                        if not unrecognised or position == len(candidates) - 1:
+                            raise
+                        _note("correlation_not_recognised", position=position)
             except lc.LicencasRejectedError as error:
                 raise await self._refused(portal, bridge, message, error) from None
             except lc.LicencasError as error:
@@ -535,9 +597,9 @@ class Gestor:
                 raise GestorError("portal_indisponivel", "O Portal não respondeu. Nada foi gravado.") from None
         if not isinstance(receipt, lc.AppliedReceipt):
             raise GestorError("portal_resposta", "O Portal devolveu uma resposta inesperada.")
-        if token is not None:
+        if used.token is not None:
             with contextlib.suppress(GestorError, OSError):
-                self._journal.mark_answered(token, _micros(self._now()))
+                self._journal.mark_answered(used.token, _micros(self._now()))
         scheduled = receipt.current_next_contact
         _note("registrado", outcome=receipt.outcome.value, agenda=receipt.agenda_effect.value)
         return {
@@ -651,6 +713,9 @@ class Gestor:
 
     async def _blocked(self, bridge: Any) -> str | None:
         """Motivo para não liberar cobrança agora: liberar sem conseguir enviar deixa a cobrança incerta."""
+        if licencas_followup.blocks_outbound(self._group):
+            # O grupo ainda está sob a guarda do conector: o agente não ouviria as respostas.
+            return "grupo_sob_guarda"
         health = await self._health(self._config.bridge_url)
         if health is None or health.get("status") != "connected":
             return "bridge_desconectada"
@@ -732,9 +797,11 @@ class Gestor:
         try:
             await self._repeat(lambda: portal.confirm_receipt(self._worker(), attempt, receipt))
         except lc.LicencasRejectedError as error:
-            # O Portal não aceita mais este recibo (tentativa superada, epoch antigo): não adianta insistir.
             _note("confirm_refused", status=error.status, code=error.code)
-            self._settle(pending, sent=True)
+            if error.status == 404 or (error.status == 409 and error.code in _CONFIRM_TERMINAL):
+                # Tentativa superada ou cobrança inexistente: este recibo nunca será aceito.
+                self._settle(pending, sent=True)
+            # O resto (autorização, epoch) pode ser corrigido: o recibo espera a próxima rodada.
             return False
         except lc.LicencasError as error:
             _note("confirm_pending", code=error.code)
@@ -773,8 +840,13 @@ class Gestor:
             pending = self._journal.snapshot()["pending"]
         except GestorError:
             return
+        oldest = _micros(self._now() - PENDING_MAX_AGE)
         for entry in pending:
             try:
+                if str(entry["accepted_at"]) < oldest:
+                    _note("pending_given_up", attempt=entry["attempt_id"])
+                    self._settle(entry, sent=True)
+                    continue
                 await self._confirm(portal, entry)
             except (KeyError, TypeError, ValueError):
                 _note("pending_malformed")

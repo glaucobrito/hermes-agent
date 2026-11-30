@@ -372,12 +372,107 @@ def test_code_typed_in_the_message_identifies_the_charge(world):
     assert world.portal.calls[1][2].correlation.token == OTHER_TOKEN
 
 
-def test_quote_of_a_message_that_is_not_a_charge_is_not_used_as_correlation(world):
+def _seen(text, *, quote=None, sender=ANA, message_id, minutes_ago=1, chat=GROUP):
+    """A group message the adapter saw earlier in this conversation."""
+    lg.remember_group_message({
+        "messageId": message_id, "chatId": chat, "senderId": sender, "senderName": "x", "isGroup": True,
+        "body": text, "quotedMessageId": quote, "quotedParticipant": INSTANCE if quote else None,
+        "timestamp": int((OPEN - timedelta(minutes=minutes_ago)).timestamp()),
+    })
+    stored = lg.recent_message(chat, message_id)
+    object.__setattr__(stored, "received_at", OPEN - timedelta(minutes=minutes_ago))
+    return stored
+
+
+@pytest.fixture(autouse=True)
+def _fresh_conversation():
+    lg._recent.clear()
+    yield
+    lg._recent.clear()
+
+
+BOT_QUESTION = "3EB0BOTQUESTION00001"
+
+
+def test_follow_up_goes_to_the_charge_this_person_was_answering(world):
+    """Three charges open; Ana quoted one, the bot asked for the days, Ana answers without quoting."""
     world.charge_sent()
+    world.charge_sent(OTHER_TOKEN, "3EB0CHARGE0000000002")
+    world.charge_sent("c3" * 20, "3EB0CHARGE0000000003")
+    _seen("estou vendo com a prefeitura", quote="3EB0CHARGE0000000002", message_id="3EB0REPLY00000000001", minutes_ago=5)
+    _seen("outro assunto", quote=CHARGE_ID, sender=STRANGER, message_id="3EB0OTHERPERSON00001", minutes_ago=2)
+
+    run(world.gestor().registrar(
+        message("15 dias", quote=None, message_id="3EB0REPLY00000000002"), resumo="Vendo com a prefeitura.",
+        retorno_em_dias=15,
+    ))
+
+    assert world.portal.calls[1][2].correlation == lc.ReplyCorrelation(quote_message_id=None, token=OTHER_TOKEN)
+
+
+def test_reply_quoting_the_bots_question_falls_back_to_the_conversation(world):
+    """People answer "15 dias" by replying to the question, whose id is not a charge."""
+    world.charge_sent()
+    world.charge_sent(OTHER_TOKEN, "3EB0CHARGE0000000002")
+    _seen("estou vendo", quote="3EB0CHARGE0000000002", message_id="3EB0REPLY00000000001", minutes_ago=5)
+    world.portal.fail["record"] = [rejected(400, "invalid_correlation")]
+
+    result = run(world.gestor().registrar(
+        message("15 dias", quote=BOT_QUESTION, message_id="3EB0REPLY00000000002"), resumo="Vendo.", retorno_em_dias=15,
+    ))
+
+    tried = [c[2].correlation for c in world.portal.calls if c[0] == "record"]
+    assert tried == [
+        lc.ReplyCorrelation(quote_message_id=BOT_QUESTION, token=None),
+        lc.ReplyCorrelation(quote_message_id=None, token=OTHER_TOKEN),
+    ]
+    assert result["registrado"] is True
+    assert world.portal.ops().count("ingest") == 1
+
+
+def test_quote_the_journal_does_not_know_is_left_for_the_portal_to_decide(world):
+    """A charge sent before the cutover: the Portal knows its id, the local journal does not."""
+    world.charge_sent(OTHER_TOKEN, "3EB0CHARGE0000000002")
+    old_charge = "3EB0OLDCONNECTOR0001"
+
+    run(world.gestor().registrar(message(quote=old_charge), resumo="Em andamento."))
+
+    tried = [c[2].correlation for c in world.portal.calls if c[0] == "record"]
+    assert tried == [lc.ReplyCorrelation(quote_message_id=old_charge, token=None)]
+    assert world.journal.snapshot()["charges"][0]["answered_at"] is None, "the newer charge was not touched"
+
+
+def test_quote_the_portal_rejects_falls_back_to_the_only_open_charge(world):
+    world.charge_sent()
+    world.portal.fail["record"] = [rejected(400, "invalid_correlation")]
 
     run(world.gestor().registrar(message(quote="3EB0SOMEONEELSE00001"), resumo="Em andamento."))
 
-    assert world.portal.calls[1][2].correlation == lc.ReplyCorrelation(quote_message_id=None, token=TOKEN)
+    tried = [c[2].correlation for c in world.portal.calls if c[0] == "record"]
+    assert tried[-1] == lc.ReplyCorrelation(quote_message_id=None, token=TOKEN)
+    assert world.journal.snapshot()["charges"][0]["answered_at"] is not None
+
+
+def test_unrecognised_quote_with_nothing_else_to_try_is_refused_and_closed(world):
+    world.portal.fail["record"] = [rejected(400, "invalid_correlation")]
+
+    with pytest.raises(lg.GestorError) as error:
+        run(world.gestor().registrar(message(quote="3EB0SOMEONEELSE00001"), resumo="Em andamento."))
+
+    assert error.value.code == "cobranca_nao_identificada"
+    assert world.portal.calls[-1][2] == lc.NeedsClarification(lc.ClarificationReason.CORRELATION_INVALID)
+
+
+def test_conversation_older_than_a_day_or_from_someone_else_is_not_an_anchor(world):
+    world.charge_sent()
+    world.charge_sent(OTHER_TOKEN, "3EB0CHARGE0000000002")
+    _seen("estou vendo", quote="3EB0CHARGE0000000002", message_id="3EB0REPLY00000000001", minutes_ago=25 * 60)
+    _seen("eu também", quote=CHARGE_ID, sender=STRANGER, message_id="3EB0OTHERPERSON00001", minutes_ago=3)
+
+    with pytest.raises(lg.GestorError) as error:
+        run(world.gestor().registrar(message("15 dias", quote=None, message_id="3EB0REPLY00000000002"), resumo="Vendo."))
+
+    assert error.value.code == "cobranca_ambigua"
 
 
 def test_answered_and_old_charges_are_not_open(world):
@@ -460,6 +555,7 @@ def test_message_from_another_chat_is_refused(world):
         (rejected(409, "correlation_stale"), "cobranca_ja_respondida", lc.ClarificationReason.CORRELATION_STALE),
         (rejected(409, "cycle_conflict"), "cobranca_ja_respondida", lc.ClarificationReason.CORRELATION_STALE),
         (rejected(400, "invalid_correlation"), "cobranca_nao_identificada", lc.ClarificationReason.CORRELATION_INVALID),
+        (rejected(409, "revision_conflict"), "portal_recusou", None),
         (rejected(400, "invalid_date"), "dados_recusados", lc.ClarificationReason.PATCH_REJECTED),
         (rejected(403, "forbidden_authority"), "portal_indisponivel", None),
         (rejected(409, "message_reused"), "mensagem_ja_usada", None),
@@ -596,6 +692,15 @@ def test_nothing_is_claimed_when_the_bridge_cannot_send(world, health, state):
     assert world.portal.calls == [] and world.sent == []
 
 
+def test_nothing_is_claimed_while_the_group_is_still_under_the_connector_guard(world, monkeypatch):
+    """Handing the group to the agent means removing the guard; until then replies would not be heard."""
+    world.claim()
+    monkeypatch.setattr(lg.licencas_followup, "blocks_outbound", lambda chat_id: chat_id == GROUP)
+
+    assert run(world.gestor().cobrar())["estado"] == "grupo_sob_guarda"
+    assert world.portal.calls == [] and world.sent == []
+
+
 def test_nothing_is_claimed_when_the_bridge_account_cannot_see_the_group(world):
     world.claim()
     world.bridge.available = False
@@ -678,14 +783,44 @@ def test_pending_receipt_is_confirmed_even_with_the_window_closed(world):
     assert world.journal.snapshot()["pending"] == []
 
 
-def test_receipt_the_portal_no_longer_accepts_stops_being_retried(world):
+@pytest.mark.parametrize("refusal", [rejected(409, "fence_stale"), rejected(409, "receipt_conflict"), rejected(404, "job_not_found")])
+def test_receipt_the_portal_will_never_accept_stops_being_retried(world, refusal):
     world.claim()
-    world.portal.fail["confirm"] = [rejected(409, "fence_stale")]
+    world.portal.fail["confirm"] = [refusal]
 
     run(world.gestor().cobrar())
 
     journal = world.journal.snapshot()
     assert journal["pending"] == [] and len(journal["charges"]) == 1
+
+
+@pytest.mark.parametrize("refusal", [rejected(401, "unauthorized"), rejected(403, "forbidden_authority"), rejected(409, "epoch_stale")])
+def test_receipt_refused_for_a_fixable_reason_stays_pending(world, refusal):
+    """Credentials or epoch can be fixed; the message is out and its receipt must still reach the Portal."""
+    world.claim()
+    world.portal.fail["confirm"] = [refusal]
+
+    assert run(world.gestor().cobrar())["estado"] == "interrompido"
+    assert len(world.journal.snapshot()["pending"]) == 1
+
+    run(world.gestor().cobrar())
+    journal = world.journal.snapshot()
+    assert journal["pending"] == [] and len(journal["charges"]) == 1
+    assert len(world.sent) == 1
+
+
+def test_pending_receipt_is_given_up_after_a_week(world):
+    world.claim()
+    world.portal.fail["confirm"] = [rejected(403, "forbidden_authority")] * 3
+    run(world.gestor().cobrar())
+    world.clock.now = OPEN + timedelta(days=8)
+    world.portal.calls.clear()
+
+    run(world.gestor().cobrar())
+
+    journal = world.journal.snapshot()
+    assert journal["pending"] == [] and len(journal["charges"]) == 1
+    assert "confirm" not in world.portal.ops()
 
 
 def test_a_run_sends_at_most_three_charges(world):
