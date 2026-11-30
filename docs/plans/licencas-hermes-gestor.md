@@ -1,0 +1,72 @@
+# Licenças: Hermes as the manager of the group
+
+Status: implemented on `feat/licencas-hermes-gestor`. Replaces the isolated
+connector (`gateway/licencas_connector*.py`) for a group that leaves the
+durable transport. Design: `DESENHO-HERMES-GESTOR-2026-11-30.md` in the pilot
+context directory.
+
+## Pieces
+
+- `gateway/licencas_gestor.py`: the Portal client, configuration and credentials
+  are the connector's (`/etc/hermes-licencas/connector.json` and
+  `credentials/`). Three services:
+  - `registrar`: `ingest_envelope` + `record_reply` for the reply a participant
+    just sent. The model supplies the summary, the status and the return date;
+    who answered, which message and which charge come from the transport and
+    from the journal.
+  - `consultar`: the queue summary.
+  - `cobrar`: `claim_due` → `prepare_intent` → plain `POST /send` →
+    `confirm_receipt`, with no model. Run by
+    `python -m gateway.licencas_gestor cobrar` (a systemd timer).
+- `tools/licencas_tool.py`: toolset `licencas` (`licencas_registrar`,
+  `licencas_consultar`, `licencas_cobrancas_abertas`). Every call checks that the
+  session is the configured group.
+- Journal `<HERMES_HOME>/licencas-gestor/<scope>/cobrancas.json`, one per group
+  and account: which message was sent for which charge, and receipts still to be
+  confirmed. The Portal stays the source of truth.
+
+## Rules the code enforces
+
+- One recorded reply per charge (the Portal marks the correlation stale after
+  the first). The group rules tell the model to gather status and return date
+  before recording.
+- A message points to at most one charge: the one it quotes or whose code it
+  carries. Quoting a message the agent sent, or quoting nothing, continues that
+  person's conversation (last 24 h). Quoting anything else goes to the Portal
+  alone; if it is not a charge, nothing is recorded.
+- Statuses the tool can set never close a follow-up. Concluding, dismissing and
+  changing validity happen in the Portal.
+- A charge is never resent. A send whose outcome is unknown is recorded as
+  `delivery_unknown`; a receipt the Portal could not take yet stays pending and
+  is retried on the next run.
+- Nothing is claimed while the window is closed, the bridge is disconnected,
+  the group is still on the durable transport or under the connector guard, or
+  the bridge account cannot see the group.
+
+## Turning it on for a group
+
+1. Stop `hermes-licencas-connector.service` (same principal and policy).
+2. Remove the group from `WHATSAPP_DURABLE_GROUP_IDS` and remove the connector
+   guard (`<HERMES_HOME>/licencas/`). Until both are gone the agent never sees
+   the group's messages, and `cobrar` refuses to run.
+3. `WHATSAPP_GROUP_ALLOWED_CHATS=<group jid>` in the gateway environment, so
+   that participants other than `WHATSAPP_ALLOWED_USERS` are heard in that
+   group. DMs are unaffected.
+4. `whatsapp:` in `config.yaml`: `group_policy: allowlist`, `group_allow_from`,
+   `channel_prompts` with the group rules, `channel_toolsets: [licencas, memory]`,
+   and the slash-command gate (`group_allow_admin_from`,
+   `group_user_allowed_commands: []`). See `docs/plans/whatsapp-group-rules.md`.
+5. Restart the gateway; enable the timer.
+
+## Known limits
+
+- With several charges open, a reply that neither quotes a charge nor follows
+  the person's own quoted reply cannot be attributed; the agent asks for the
+  quote.
+- The conversation memory used for attribution lives in the gateway process and
+  is lost on restart.
+- A `delivery_unknown` charge needs an operator: the Portal never resends it.
+- A message that arrives while the gateway is down is not replayed.
+- `cobrar` does not prove which account the bridge is logged in as, and does
+  not check the bridge mode (`self-chat` drops group messages).
+- `WHATSAPP_GROUP_ALLOWED_CHATS` is environment-only.
