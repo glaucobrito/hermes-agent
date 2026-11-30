@@ -83,11 +83,27 @@ def test_unreadable_config_keeps_the_last_group_policy():
         assert resolve(unreadable, "whatsapp", "dm", DM) is None
 
 
-def test_removing_the_section_in_a_readable_config_is_an_opt_out():
+def test_scoping_is_not_switched_off_while_the_gateway_runs():
+    """A half-saved file can parse and simply lack the section; only a restart turns scoping off."""
     assert resolve(CFG, "whatsapp", "group", GROUP) == ["memory"]
 
+    assert resolve({"model": {"default": "m"}}, "whatsapp", "group", GROUP) == ["memory"]
+    assert resolve({"whatsapp": {"group_policy": "open"}}, "whatsapp", "group", GROUP) == ["memory"]
+    assert resolve({}, "whatsapp", "group", OTHER_GROUP) == ["hermes-group-none"]
+
+
+def test_a_newer_section_replaces_the_remembered_one():
+    assert resolve(CFG, "whatsapp", "group", OTHER_GROUP) == ["hermes-group-none"]
+
+    newer = {"whatsapp": {"channel_toolsets": {OTHER_GROUP: ["memory"]}}}
+    assert resolve(newer, "whatsapp", "group", OTHER_GROUP) == ["memory"]
+    assert resolve(newer, "whatsapp", "group", GROUP) == ["hermes-group-none"]
+    assert resolve({}, "whatsapp", "group", OTHER_GROUP) == ["memory"]
+
+
+def test_readable_config_without_the_section_is_a_plain_install():
     assert resolve({"model": {"default": "m"}}, "whatsapp", "group", GROUP) is None
-    assert resolve({}, "whatsapp", "group", GROUP) is None
+    assert resolve(CFG, "whatsapp", "group", GROUP) == ["memory"], "scoping can still be turned on later"
 
 
 def _write_config(text):
@@ -104,6 +120,8 @@ def test_broken_config_file_with_no_policy_seen_fails_closed(broken):
     _write_config(broken)
 
     assert resolve({}, "whatsapp", "group", GROUP) == ["hermes-group-none"]
+    assert resolve(["a", "list"], "whatsapp", "group", GROUP) == ["hermes-group-none"]
+    assert resolve("just text", "whatsapp", "group", GROUP) == ["hermes-group-none"]
     assert resolve({}, "whatsapp", "dm", DM) is None
     assert resolve({}, "telegram", "group", GROUP) is None
 
@@ -112,6 +130,37 @@ def test_broken_config_file_with_no_policy_seen_fails_closed(broken):
 def test_missing_or_empty_config_file_keeps_today_behaviour(content):
     if content is not None:
         _write_config(content)
+
+    assert resolve({}, "whatsapp", "group", GROUP) is None
+
+
+def test_policy_seeded_at_startup_covers_a_first_turn_during_a_save():
+    from gateway.channel_scope import remember_channel_policy
+
+    remember_channel_policy(CFG)
+
+    assert resolve({}, "whatsapp", "group", GROUP) == ["memory"]
+    assert resolve({}, "whatsapp", "group", OTHER_GROUP) == ["hermes-group-none"]
+
+
+def test_gateway_runner_seeds_the_policy_when_it_starts(gateway_home):
+    from gateway.config import GatewayConfig
+
+    gateway_run.GatewayRunner(GatewayConfig())
+    (gateway_home / "config.yaml").write_text("", encoding="utf-8")
+
+    assert resolve({}, "whatsapp", "group", GROUP) == ["memory"]
+
+
+def test_an_empty_read_is_checked_against_the_file_before_deciding():
+    """The gateway's read can race a save and come back empty while the file is fine."""
+    _write_config(f'model:\n  default: m\nwhatsapp:\n  channel_toolsets:\n    "{GROUP}": [memory]\n')
+
+    assert resolve({}, "whatsapp", "group", GROUP) == ["memory"]
+
+
+def test_an_empty_read_over_a_file_without_the_section_is_a_plain_install():
+    _write_config("model:\n  default: m\n")
 
     assert resolve({}, "whatsapp", "group", GROUP) is None
 

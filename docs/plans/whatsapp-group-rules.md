@@ -44,11 +44,12 @@ JIDs must be written exactly as WhatsApp reports them, quoted, with no spaces.
 A key that does not match leaves the group without tools; it never falls back
 to the platform toolsets.
 
-The gateway re-reads `config.yaml` on every message. If the file stops parsing
-or comes back empty (an editor saving in place), the last section read keeps
-applying; only a readable, non-empty config without the section turns scoping
-off. A gateway started on a file that does not parse gives WhatsApp groups no
-tools until the file is fixed.
+The gateway re-reads `config.yaml` on every message, so a new or changed
+section applies to the next message. Turning scoping off is different: once the
+gateway has seen the section, a config without it (unreadable, empty, saved
+halfway, or edited to remove it) does not unscope the groups. Remove the
+section and restart the gateway. A gateway started on a file that does not
+parse gives WhatsApp groups no tools until the file is fixed.
 
 A scoped group always runs in Hermes own loop on this gateway: proxy mode
 (`gateway.proxy_url`) and the `codex_app_server` runtime are skipped for it,

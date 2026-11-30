@@ -1429,6 +1429,11 @@ class GatewayRunner:
         # aqui, antes de adapters, cron e qualquer envio.
         licencas_followup.current_guard()
         self.config = config or load_gateway_config()
+        # Per-group policy for WhatsApp (whatsapp.channel_toolsets): read it now
+        # so the first group turn never depends on config.yaml being readable
+        # at that instant.
+        from gateway.channel_scope import remember_channel_policy
+        remember_channel_policy(_load_gateway_config())
         self.adapters: Dict[Platform, BasePlatformAdapter] = {}
         self._warn_if_docker_media_delivery_is_risky()
         _gateway_runner_ref = _weakref.ref(self)

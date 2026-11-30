@@ -20,17 +20,24 @@ from collections.abc import Mapping
 NO_TOOLS_TOOLSET = "hermes-group-none"
 _WILDCARD_TOOLSETS = frozenset({"all", "*"})
 
-# The gateway re-reads config.yaml on every message and gets {} when the file
-# cannot be read or parsed. A typo in the file must not hand a scoped group the
-# platform toolsets and the shared memory, so the last section seen in a
-# readable config stays in force until a readable config says otherwise.
-_UNSEEN = object()  # no readable config seen yet
-_ABSENT = object()  # readable config without the section: scoping is off
+# The gateway re-reads config.yaml on every message. That read comes back {}
+# when the file cannot be read or parsed, and a file caught half-saved can parse
+# and simply lack the section. None of that may hand a scoped group the platform
+# toolsets and the shared memory, so once this process has seen the section it
+# stays scoped: a newer section replaces the remembered one, a config without
+# the section does not. Turning scoping off takes a gateway restart. The gateway
+# seeds the policy at startup.
+_UNSEEN = object()  # this process has not seen the section
+_ABSENT = object()  # scoping is off
 _last_section: object = _UNSEEN
 
 
-def _config_file_is_broken() -> bool:
-    """True when config.yaml exists but is not a YAML mapping (or cannot be read)."""
+def _read_config_file() -> tuple[str, Mapping | None]:
+    """Read config.yaml once: ``("ok", mapping)``, ``("empty", None)`` or ``("broken", None)``.
+
+    ``empty`` is a missing file or one with no content; ``broken`` is a file
+    that exists but cannot be read as a YAML mapping.
+    """
     try:
         import yaml
 
@@ -38,28 +45,43 @@ def _config_file_is_broken() -> bool:
 
         path = get_config_path()
         if not path.exists():
-            return False
+            return "empty", None
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
     except Exception:
-        return True
-    return data is not None and not isinstance(data, Mapping)
+        return "broken", None
+    if data is None or data == {}:
+        return "empty", None
+    return ("ok", data) if isinstance(data, Mapping) else ("broken", None)
+
+
+def _section_in(config: object) -> object:
+    whatsapp = config.get("whatsapp") if isinstance(config, Mapping) else None
+    if isinstance(whatsapp, Mapping) and "channel_toolsets" in whatsapp:
+        return whatsapp["channel_toolsets"]
+    return _ABSENT
 
 
 def _channel_toolsets_section(user_config: object) -> object:
     """The ``whatsapp.channel_toolsets`` value in force, or ``_ABSENT``."""
     global _last_section
-    if isinstance(user_config, Mapping) and user_config:
-        whatsapp = user_config.get("whatsapp")
-        present = isinstance(whatsapp, Mapping) and "channel_toolsets" in whatsapp
-        _last_section = copy.deepcopy(whatsapp["channel_toolsets"]) if present else _ABSENT
-        return _last_section
-    # Nothing usable was read this time.
-    if _last_section is not _UNSEEN:
-        return _last_section
-    # Never saw a readable config: an absent or empty file is a plain install
-    # (scoping off); a file that does not parse may be hiding the section, so
-    # groups get the empty section and therefore no tools.
-    return None if _config_file_is_broken() else _ABSENT
+    section = _section_in(user_config)
+    readable = isinstance(user_config, Mapping) and bool(user_config)
+    if section is _ABSENT and _last_section is _UNSEEN and not readable:
+        # Nothing usable was read and nothing is remembered. Look at the file
+        # itself: the caller's read may have raced a save, and a file that
+        # does not parse may be hiding the section (groups then get no tools).
+        state, on_disk = _read_config_file()
+        if state == "broken":
+            return None
+        section = _section_in(on_disk)
+    if section is not _ABSENT:
+        _last_section = copy.deepcopy(section)
+    return _ABSENT if _last_section is _UNSEEN else _last_section
+
+
+def remember_channel_policy(user_config: object) -> None:
+    """Seed the policy at gateway startup, before any WhatsApp turn needs it."""
+    _channel_toolsets_section(user_config)
 
 
 def resolve_channel_toolsets(
