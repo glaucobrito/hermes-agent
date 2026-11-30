@@ -596,6 +596,14 @@ def test_nothing_is_claimed_when_the_bridge_cannot_send(world, health, state):
     assert world.portal.calls == [] and world.sent == []
 
 
+def test_nothing_is_claimed_when_the_bridge_account_cannot_see_the_group(world):
+    world.claim()
+    world.bridge.available = False
+
+    assert run(world.gestor().cobrar())["estado"] == "grupo_inacessivel"
+    assert world.portal.calls == [] and world.sent == []
+
+
 def test_uncertain_send_is_recorded_as_unknown_and_never_resent(world):
     world.claim(2)
     world.send_result = None

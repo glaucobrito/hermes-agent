@@ -627,7 +627,7 @@ class Gestor:
             await self._reconcile(portal, outcome)
             if not msg.delivery_window_open(self._now()):
                 return {**outcome, "estado": "janela_fechada"}
-            blocked = await self._blocked()
+            blocked = await self._blocked(bridge)
             if blocked is not None:
                 _note("cobrar_blocked", reason=blocked)
                 return {**outcome, "estado": blocked}
@@ -646,7 +646,8 @@ class Gestor:
                     return {**outcome, "estado": "interrompido"}
         return {**outcome, "estado": "limite_da_rodada"}
 
-    async def _blocked(self) -> str | None:
+    async def _blocked(self, bridge: Any) -> str | None:
+        """Motivo para não liberar cobrança agora: liberar sem conseguir enviar deixa a cobrança incerta."""
         health = await self._health(self._config.bridge_url)
         if health is None or health.get("status") != "connected":
             return "bridge_desconectada"
@@ -654,6 +655,9 @@ class Gestor:
         if isinstance(durable, Mapping) and durable.get("enabled") is True:
             # Com o transporte durável ligado a bridge recusa o envio comum para o grupo.
             return "durable_ligado"
+        if await bridge.participants() is None:
+            # A conta logada na bridge não enxerga o grupo configurado.
+            return "grupo_inacessivel"
         return None
 
     async def _owner_membership(self, bridge: Any, owner_jid: str | None) -> lc.OwnerMembership | None:
