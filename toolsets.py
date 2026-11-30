@@ -206,6 +206,14 @@ TOOLSETS = {
         "includes": []
     },
     
+    # Gestor de Alvarás/Licenças no grupo de WhatsApp. Fora de todo toolset de
+    # plataforma: só entra em whatsapp.channel_toolsets do grupo (tools/licencas_tool.py).
+    "licencas": {
+        "description": "Alvarás/Licenças: registrar respostas e consultar a fila no Portal (grupo de WhatsApp)",
+        "tools": ["licencas_registrar", "licencas_consultar", "licencas_cobrancas_abertas"],
+        "includes": []
+    },
+
     "session_search": {
         "description": "Search and recall past conversations with summarization",
         "tools": ["session_search"],

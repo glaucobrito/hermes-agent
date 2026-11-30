@@ -1,0 +1,780 @@
+"""Hermes como gestor do grupo de Alvarás/Licenças.
+
+Substitui o conector isolado quando o grupo sai do transporte durável e passa a ser atendido pelo
+agente Hermes (``DESENHO-HERMES-GESTOR-2026-11-30``). Três serviços sobre o MESMO cliente do Portal,
+a MESMA configuração e as MESMAS credenciais do conector:
+
+* ``registrar``: grava no Portal a resposta de um participante a uma cobrança (``ingest_envelope`` +
+  ``record_reply``). O modelo interpreta o texto; quem respondeu, a mensagem e a cobrança vêm do
+  transporte e do diário, nunca do modelo.
+* ``consultar``: o resumo da fila, igual ao que o conector devolvia.
+* ``cobrar``: envia as cobranças que o Portal liberou (``claim_due`` -> ``prepare_intent`` ->
+  ``POST /send`` -> ``confirm_receipt``). Sem modelo: roda por ``python -m gateway.licencas_gestor
+  cobrar``. O texto vem do Portal.
+
+Portal é a fonte de verdade. O diário local (``cobrancas.json``) guarda só o que o transporte durável
+guardava: que mensagem foi enviada para qual cobrança, para amarrar a resposta de quem não citou a
+mensagem, e o recibo que ainda falta confirmar.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import fcntl
+import hashlib
+import json
+import logging
+import os
+import sys
+import tempfile
+import threading
+from collections import OrderedDict
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any, Final, TypeVar
+from zoneinfo import ZoneInfo
+
+import httpx
+
+from gateway import licencas_bridge as lb
+from gateway import licencas_client as lc
+from gateway import licencas_connector_config as cc
+from gateway import licencas_inbound as li
+from gateway import licencas_messages as msg
+from gateway import licencas_reply_parser as rp
+
+logger = logging.getLogger(__name__)
+
+T = TypeVar("T")
+
+CONFIG_ENV: Final = "HERMES_LICENCAS_CONFIG"
+CREDENTIALS_ENV: Final = "HERMES_LICENCAS_CREDENTIALS"
+DEFAULT_CONFIG_PATH: Final = "/etc/hermes-licencas/connector.json"
+DEFAULT_CREDENTIALS_DIR: Final = "/etc/hermes-licencas/credentials"
+
+#: Só situações que não encerram o acompanhamento. Concluir ou dispensar fica no Portal.
+SITUACOES: Final[Mapping[str, lc.OperationalStatus]] = {
+    "em_andamento": lc.OperationalStatus.IN_PROGRESS,
+    "aguardando_terceiro": lc.OperationalStatus.WAITING_THIRD_PARTY,
+    "aguardando_orgao_publico": lc.OperationalStatus.WAITING_PUBLIC_AGENCY,
+    "bloqueado": lc.OperationalStatus.BLOCKED,
+}
+MIN_RESUMO_CHARS: Final = 3
+MAX_RETORNO_DIAS: Final = 365
+
+LEASE_SECONDS: Final = 60
+SEND_MARGIN: Final = timedelta(milliseconds=500)
+SEND_TIMEOUT_S: Final = 20.0
+HEALTH_TIMEOUT_S: Final = 3.0
+MAX_CHARGES_PER_RUN: Final = 3
+BUSY_BACKOFF_S: Final = (0.5, 1.0, 2.0)
+QUERY_PAGE_SIZE: Final = 50
+QUERY_MAX_PAGES: Final = 10
+
+RECENT_MESSAGES: Final = 256
+JOURNAL_KEEP: Final = 200
+OPEN_CHARGE_MAX_AGE: Final = timedelta(days=30)
+_ZONE: Final = ZoneInfo(rp.TIMEZONE)
+
+
+class GestorError(Exception):
+    """Falha com código fixo e uma frase para o modelo repassar. Sem dado de pessoa nem segredo."""
+
+    def __init__(self, code: str, detail: str) -> None:
+        super().__init__(code)
+        self.code = code
+        self.detail = detail
+
+
+# ---------------------------------------------------------------- mensagens recentes do grupo
+
+
+@dataclass(frozen=True, slots=True)
+class GroupMessage:
+    """O que o transporte disse sobre uma mensagem de grupo. Nada aqui vem do modelo."""
+
+    chat_id: str
+    message_id: str
+    sender_jid: str
+    sender_name: str | None
+    text: str
+    sent_at: datetime
+    received_at: datetime
+    quote_id: str | None
+    quote_actor: str | None
+
+
+_recent: OrderedDict[tuple[str, str], GroupMessage] = OrderedDict()
+_recent_lock = threading.Lock()
+
+
+def _provider_time(value: object) -> datetime | None:
+    """``messageTimestamp`` do Baileys: número, texto de dígitos ou ``Long`` serializado."""
+    if isinstance(value, Mapping) and isinstance(value.get("low"), int):
+        high = value.get("high")
+        value = (value["low"] & 0xFFFFFFFF) + ((high if isinstance(high, int) else 0) << 32)
+    if isinstance(value, str) and value.isdigit():
+        value = int(value)
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    try:
+        return datetime.fromtimestamp(int(value), UTC)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def remember_group_message(data: Mapping[str, object]) -> None:
+    """Chamado pelo adaptador do WhatsApp para cada mensagem de grupo aceita. Sem E/S."""
+    chat_id, message_id, sender = data.get("chatId"), data.get("messageId"), data.get("senderId")
+    if data.get("isGroup") is not True:
+        return
+    if not (isinstance(chat_id, str) and isinstance(message_id, str) and isinstance(sender, str)):
+        return
+    now = datetime.now(UTC)
+    body, name = data.get("body"), data.get("senderName")
+    quote, quote_actor = data.get("quotedMessageId"), data.get("quotedParticipant")
+    message = GroupMessage(
+        chat_id=chat_id,
+        message_id=message_id,
+        sender_jid=sender,
+        sender_name=li._clean_name(name) if isinstance(name, str) else None,
+        text=body if isinstance(body, str) else "",
+        sent_at=_provider_time(data.get("timestamp")) or now,
+        received_at=now,
+        quote_id=li._quote_id(quote) if isinstance(quote, str) else None,
+        quote_actor=li._quote_actor(quote_actor) if isinstance(quote_actor, str) else None,
+    )
+    with _recent_lock:
+        _recent[(chat_id, message_id)] = message
+        _recent.move_to_end((chat_id, message_id))
+        while len(_recent) > RECENT_MESSAGES:
+            _recent.popitem(last=False)
+
+
+def recent_message(chat_id: str, message_id: str) -> GroupMessage | None:
+    with _recent_lock:
+        return _recent.get((chat_id, message_id))
+
+
+# ---------------------------------------------------------------- configuração
+
+
+def config_path() -> str:
+    return os.environ.get(CONFIG_ENV) or DEFAULT_CONFIG_PATH
+
+
+def is_configured() -> bool:
+    """Barato e sem ler segredo: a configuração do conector existe neste host."""
+    return os.path.isfile(config_path())
+
+
+def load_config() -> cc.ConnectorConfig:
+    """Configuração e credenciais do conector. Desligada (``enabled=false``) ou ilegível: indisponível."""
+    try:
+        config = cc.load_connector_config(
+            config_path(),
+            credentials_dir=os.environ.get(CREDENTIALS_ENV) or DEFAULT_CREDENTIALS_DIR,
+        )
+    except lc.LicencasConfigError as error:
+        raise GestorError("config", "A integração de Licenças não está configurada neste servidor.") from error
+    if not config.enabled:
+        raise GestorError("desligado", "A integração de Licenças está desligada.")
+    return config
+
+
+# ---------------------------------------------------------------- diário das cobranças enviadas
+
+
+class Journal:
+    """``cobrancas.json``: cobranças enviadas e recibos por confirmar. Um arquivo, trava e troca atômica."""
+
+    def __init__(self, directory: Path) -> None:
+        self._dir = directory
+        self._path = directory / "cobrancas.json"
+
+    @contextlib.contextmanager
+    def _locked(self):
+        self._dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with open(self._dir / "cobrancas.lock", "a+", encoding="utf-8") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+
+    def _read(self) -> dict[str, list[dict[str, Any]]]:
+        try:
+            data = json.loads(self._path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            data = {}
+        except (OSError, ValueError) as error:
+            raise GestorError("diario", "O diário local das cobranças está ilegível.") from error
+        if not isinstance(data, dict):
+            raise GestorError("diario", "O diário local das cobranças está ilegível.")
+        return {
+            "charges": [c for c in data.get("charges", []) if isinstance(c, dict)],
+            "pending": [p for p in data.get("pending", []) if isinstance(p, dict)],
+        }
+
+    def _write(self, data: dict[str, list[dict[str, Any]]]) -> None:
+        data["charges"] = data["charges"][-JOURNAL_KEEP:]
+        fd, tmp = tempfile.mkstemp(dir=str(self._dir), prefix=".cobrancas.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump({"version": 1, **data}, handle, ensure_ascii=False)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, self._path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+
+    def _change(self, change: Callable[[dict[str, list[dict[str, Any]]]], T]) -> T:
+        with self._locked():
+            data = self._read()
+            result = change(data)
+            self._write(data)
+            return result
+
+    def snapshot(self) -> dict[str, list[dict[str, Any]]]:
+        with self._locked():
+            return self._read()
+
+    def add_pending(self, entry: dict[str, Any]) -> None:
+        self._change(lambda data: data["pending"].append(entry))
+
+    def settle(self, attempt_id: str, charge: dict[str, Any] | None) -> None:
+        """Tira o recibo pendente; ``charge`` (se houver) entra como cobrança enviada."""
+
+        def change(data: dict[str, list[dict[str, Any]]]) -> None:
+            data["pending"] = [p for p in data["pending"] if p.get("attempt_id") != attempt_id]
+            if charge is not None:
+                data["charges"].append(charge)
+
+        self._change(change)
+
+    def mark_answered(self, token: str, at: str) -> None:
+        def change(data: dict[str, list[dict[str, Any]]]) -> None:
+            for charge in data["charges"]:
+                if charge.get("token") == token and not charge.get("answered_at"):
+                    charge["answered_at"] = at
+
+        self._change(change)
+
+
+def default_journal_dir() -> Path:
+    from hermes_constants import get_hermes_home
+
+    return get_hermes_home() / "licencas-gestor"
+
+
+# ---------------------------------------------------------------- transporte comum da bridge
+
+
+async def bridge_health(bridge_url: str) -> Mapping[str, object] | None:
+    try:
+        async with httpx.AsyncClient(trust_env=False, timeout=HEALTH_TIMEOUT_S) as http:
+            reply = await http.get(f"{bridge_url}/health")
+        data = reply.json() if reply.status_code == 200 else None
+    except (httpx.HTTPError, ValueError):
+        return None
+    return data if isinstance(data, Mapping) else None
+
+
+async def bridge_send(bridge_url: str, chat_id: str, text: str) -> tuple[str, ...] | None:
+    """Um ``POST /send`` comum, sem repetição. ``None`` = não se sabe se a mensagem saiu."""
+    try:
+        async with httpx.AsyncClient(trust_env=False, timeout=SEND_TIMEOUT_S) as http:
+            reply = await http.post(f"{bridge_url}/send", json={"chatId": chat_id, "message": text})
+        data = reply.json() if reply.status_code == 200 else None
+    except (httpx.HTTPError, ValueError):
+        return None
+    ids = data.get("messageIds") if isinstance(data, Mapping) and data.get("success") is True else None
+    if not isinstance(ids, list) or not ids or len(set(ids)) != len(ids):
+        return None
+    if not all(isinstance(i, str) and lc._RECEIPT_MESSAGE_ID.fullmatch(i) for i in ids):
+        return None
+    return tuple(ids)
+
+
+# ---------------------------------------------------------------- o gestor
+
+
+def _micros(moment: datetime) -> str:
+    return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _seconds(moment: datetime) -> str:
+    return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _local_day(stamp: str) -> str:
+    return datetime.fromisoformat(stamp).astimezone(_ZONE).strftime("%d/%m/%Y")
+
+
+def _note(event: str, **fields: object) -> None:
+    logger.info("licencas_gestor %s %s", event, " ".join(f"{k}={v}" for k, v in fields.items()))
+
+
+class Gestor:
+    """Uma instância por operação. Dependências injetáveis só para os testes."""
+
+    def __init__(
+        self,
+        config: cc.ConnectorConfig,
+        *,
+        journal: Journal | None = None,
+        portal: Callable[[], Any] | None = None,
+        bridge: Callable[[], Any] | None = None,
+        send: Callable[[str, str, str], Awaitable[tuple[str, ...] | None]] = bridge_send,
+        health: Callable[[str], Awaitable[Mapping[str, object] | None]] = bridge_health,
+        now: Callable[[], datetime] = lambda: datetime.now(UTC),
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        self._config = config
+        self._group = config.client.group_jid
+        self._journal = journal or Journal(default_journal_dir())
+        self._portal = portal or (lambda: lc.LicencasClient(config.client))
+        self._bridge = bridge or (lambda: lb.DurableBridge(config))
+        self._send = send
+        self._health = health
+        self._now = now
+        self._sleep = sleep
+
+    @property
+    def group_jid(self) -> str:
+        return self._group
+
+    @contextlib.asynccontextmanager
+    async def _open(self) -> AsyncIterator[tuple[Any, Any]]:
+        portal, bridge = self._portal(), self._bridge()
+        try:
+            yield portal, bridge
+        finally:
+            for resource in (portal, bridge):
+                with contextlib.suppress(Exception):
+                    await resource.aclose()
+
+    async def _repeat(self, call: Callable[[], Awaitable[T]]) -> T:
+        """``busy`` repete até 3x; ``replay_unconfirmed`` repete 1x. O resto sobe."""
+        busy, replayed = 0, False
+        while True:
+            try:
+                return await call()
+            except lc.LicencasBusyError:
+                if busy == len(BUSY_BACKOFF_S):
+                    raise
+                await self._sleep(BUSY_BACKOFF_S[busy])
+                busy += 1
+            except lc.LicencasReplayUnconfirmedError:
+                if replayed:
+                    raise
+                replayed = True
+
+    def _worker(self) -> lc.WorkerContext:
+        return lc.WorkerContext(observed_at=_micros(self._now()))
+
+    # ------------------------------------------------------------ quem falou e o que foi dito
+
+    def _envelope_id(self, message: GroupMessage) -> str:
+        """Estável por mensagem: repetir a operação reusa a mesma captura no Portal."""
+        material = ["hermes-gestor.v1", self._config.client.account_binding_hash, self._group, message.message_id]
+        return hashlib.sha256(json.dumps(material).encode("utf-8")).hexdigest()
+
+    async def _actor(self, bridge: Any, message: GroupMessage) -> lc.ActorContext:
+        """Contexto de ator com participação atestada AGORA pela bridge (o Portal exige atestado fresco)."""
+        if message.chat_id != self._group:
+            raise GestorError("fora_do_grupo", "Esta conversa não é o grupo de Alvarás/Licenças.")
+        verdict = await bridge.membership(message.sender_jid)
+        if verdict.kind is lb.MembershipKind.NOT_MEMBER:
+            raise GestorError("nao_participante", "Quem enviou a mensagem não é participante atual do grupo.")
+        if verdict.kind is not lb.MembershipKind.MEMBER or verdict.attestation is None:
+            _note("membership_unavailable", reason=verdict.reason)
+            raise GestorError("participacao_indisponivel", "Não consegui confirmar agora quem participa do grupo.")
+        return lc.ActorContext(
+            actor_jid=message.sender_jid,
+            actor_display_name=message.sender_name,
+            wa_message_id=message.message_id,
+            envelope_id=self._envelope_id(message),
+            message_timestamp=_seconds(message.sent_at),
+            observed_at=_micros(self._now()),
+            membership=verdict.attestation,
+            phone=li.LicencasInbound._phone(message.sender_jid, verdict.attestation.checked_at),
+        )
+
+    async def _ingest(self, portal: Any, bridge: Any, message: GroupMessage) -> lc.IngestReceipt:
+        text, cut = rp.fit_text(message.text)
+        envelope = lc.InboundEnvelope(
+            received_at=_micros(message.received_at),
+            text=text,
+            text_truncated=cut,
+            quote_message_id=message.quote_id,
+            quote_actor_jid=message.quote_actor,
+            attachment_metadata=None,
+        )
+
+        async def call() -> lc.IngestReceipt:
+            return await portal.ingest_envelope(await self._actor(bridge, message), envelope)
+
+        return await self._repeat(call)
+
+    async def _close(self, portal: Any, bridge: Any, message: GroupMessage, reason: lc.ClarificationReason) -> None:
+        """Fecha a captura que não virou atualização. Melhor esforço: a falha aqui não muda a resposta."""
+        try:
+            await portal.record_reply(await self._actor(bridge, message), lc.NeedsClarification(reason))
+        except (lc.LicencasError, GestorError) as error:
+            _note("close_failed", code=getattr(error, "code", "error"))
+
+    # ------------------------------------------------------------ registrar
+
+    def _charge_for(self, message: GroupMessage, codigo: str | None) -> tuple[str | None, str | None]:
+        """``(citação, código)`` da cobrança respondida. Só o diário e o transporte decidem."""
+        charges = self._journal.snapshot()["charges"]
+        quoted = next(
+            (c for c in charges if message.quote_id is not None and message.quote_id in c.get("message_ids", [])),
+            None,
+        )
+        if quoted is not None:
+            return message.quote_id, quoted.get("token")
+        if codigo is not None:
+            if lc._PROMPT_TOKEN.fullmatch(codigo) is None:
+                raise GestorError("codigo_invalido", "O código da cobrança não tem o formato esperado.")
+            return None, codigo
+        codes = rp.extract_codes(message.text)
+        if len(codes) == 1:
+            return None, codes[0]
+        open_charges = self._open_charges(charges)
+        if len(open_charges) == 1:
+            return None, open_charges[0].get("token")
+        if not open_charges:
+            raise GestorError("sem_cobranca_aberta", "Não há cobrança enviada aguardando resposta.")
+        raise GestorError(
+            "cobranca_ambigua",
+            "Há mais de uma cobrança aguardando resposta. Peça para a pessoa responder citando a mensagem da "
+            "cobrança, ou use licencas_cobrancas_abertas e informe o código.",
+        )
+
+    def _open_charges(self, charges: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        oldest = _micros(self._now() - OPEN_CHARGE_MAX_AGE)
+        return [c for c in charges if not c.get("answered_at") and str(c.get("sent_at", "")) >= oldest]
+
+    def _due_at(self, retorno_em_dias: int | None) -> str | None:
+        if retorno_em_dias is None:
+            return None
+        if isinstance(retorno_em_dias, bool) or not isinstance(retorno_em_dias, int):
+            raise GestorError("retorno_invalido", "retorno_em_dias deve ser um número inteiro de dias.")
+        if not 1 <= retorno_em_dias <= MAX_RETORNO_DIAS:
+            raise GestorError("retorno_invalido", f"retorno_em_dias deve ficar entre 1 e {MAX_RETORNO_DIAS}.")
+        day = self._now().astimezone(_ZONE).date() + timedelta(days=retorno_em_dias)
+        hour, minute = rp.DEFAULT_CONTACT_TIME
+        return datetime(day.year, day.month, day.day, hour, minute, tzinfo=_ZONE).isoformat()
+
+    async def registrar(
+        self,
+        message: GroupMessage,
+        *,
+        resumo: object,
+        retorno_em_dias: int | None = None,
+        situacao: str | None = None,
+        codigo: str | None = None,
+    ) -> dict[str, object]:
+        """Grava a resposta desta mensagem na cobrança correspondente. Uma vez por cobrança."""
+        if not isinstance(resumo, str) or len(resumo.strip()) < MIN_RESUMO_CHARS:
+            raise GestorError("resumo_invalido", "Informe um resumo do que a pessoa respondeu.")
+        resumo = resumo.strip()
+        if len(resumo) > rp.MAX_SUMMARY_CHARS:
+            raise GestorError("resumo_invalido", f"O resumo passa de {rp.MAX_SUMMARY_CHARS} caracteres.")
+        if situacao is not None and situacao not in SITUACOES:
+            raise GestorError("situacao_invalida", "Situação fora da lista: " + ", ".join(SITUACOES) + ".")
+        due_at = self._due_at(retorno_em_dias)
+        quote, token = self._charge_for(message, codigo)
+        disposition = lc.ApplyReply(
+            correlation=lc.ReplyCorrelation(quote_message_id=quote, token=token),
+            patch=lc.ReplyPatch(
+                operational_status=SITUACOES[situacao] if situacao is not None else lc.UNSET,
+                blocker_summary=resumo,
+                next_contact=lc.NextContactSchedule(due_at=due_at, timezone=rp.TIMEZONE)
+                if due_at is not None
+                else lc.UNSET,
+            ),
+        )
+        async with self._open() as (portal, bridge):
+            try:
+                await self._ingest(portal, bridge, message)
+
+                async def apply() -> object:
+                    return await portal.record_reply(await self._actor(bridge, message), disposition)
+
+                receipt = await self._repeat(apply)
+            except lc.LicencasRejectedError as error:
+                raise await self._refused(portal, bridge, message, error) from None
+            except lc.LicencasError as error:
+                _note("registrar_failed", code=error.code)
+                raise GestorError("portal_indisponivel", "O Portal não respondeu. Nada foi gravado.") from None
+        if not isinstance(receipt, lc.AppliedReceipt):
+            raise GestorError("portal_resposta", "O Portal devolveu uma resposta inesperada.")
+        if token is not None:
+            with contextlib.suppress(GestorError, OSError):
+                self._journal.mark_answered(token, _micros(self._now()))
+        scheduled = receipt.current_next_contact
+        _note("registrado", outcome=receipt.outcome.value, agenda=receipt.agenda_effect.value)
+        return {
+            "registrado": True,
+            "ja_estava_registrado": receipt.outcome is lc.ApplyOutcome.ALREADY_APPLIED,
+            "proxima_cobranca": _local_day(scheduled.due_at) if scheduled is not None else None,
+        }
+
+    async def _refused(
+        self, portal: Any, bridge: Any, message: GroupMessage, error: lc.LicencasRejectedError
+    ) -> GestorError:
+        status, code = error.status, error.code
+        _note("registrar_refused", status=status, code=code)
+        reasons = lc.ClarificationReason
+        if status in li._AUTH_STATUSES:
+            return GestorError("portal_indisponivel", "O Portal recusou a autorização. Nada foi gravado.")
+        if status == 409 and code in li._INGEST_CONFLICTS:
+            return GestorError(
+                "mensagem_ja_usada",
+                "Esta mensagem já foi tratada antes. Peça para a pessoa responder de novo, citando a cobrança.",
+            )
+        if status == 409 and code in li._STALE:
+            await self._close(portal, bridge, message, reasons.CORRELATION_STALE)
+            return GestorError(
+                "cobranca_ja_respondida",
+                "Essa cobrança já teve resposta registrada ou o acompanhamento mudou depois dela. "
+                "Atualização nova só pelo Portal ou na próxima cobrança.",
+            )
+        if status == 400 and code == "invalid_correlation":
+            await self._close(portal, bridge, message, reasons.CORRELATION_INVALID)
+            return GestorError("cobranca_nao_identificada", "O Portal não reconheceu a cobrança respondida.")
+        if status == 400 and code in li._PATCH_REFUSALS:
+            await self._close(portal, bridge, message, reasons.PATCH_REJECTED)
+            return GestorError("dados_recusados", f"O Portal recusou os dados informados ({code}).")
+        return GestorError("portal_recusou", f"O Portal recusou o registro ({code}). Nada foi gravado.")
+
+    # ------------------------------------------------------------ consultar
+
+    async def consultar(self, message: GroupMessage) -> dict[str, object]:
+        """Resumo da fila do Portal, pedido por um participante do grupo."""
+        async with self._open() as (portal, bridge):
+            try:
+                ingest = await self._ingest(portal, bridge, message)
+                items: list[lc.FollowupItem] = []
+                cursor: str | None = None
+                more = False
+                for page_number in range(QUERY_MAX_PAGES):
+
+                    async def page(after: str | None = cursor) -> lc.FollowupPage:
+                        return await portal.query_followups(
+                            await self._actor(bridge, message),
+                            lc.FollowupFilter(),
+                            limit=QUERY_PAGE_SIZE,
+                            cursor=after,
+                        )
+
+                    result = await self._repeat(page)
+                    items.extend(result.items)
+                    cursor = result.next_cursor
+                    if cursor is None:
+                        break
+                    more = page_number == QUERY_MAX_PAGES - 1
+                text = msg.render_summary(items, more_pages=more)
+            except (lc.LicencasError, msg.MessageError) as error:
+                _note("consultar_failed", code=getattr(error, "code", "render"))
+                raise GestorError("portal_indisponivel", "Não consegui consultar o Portal agora.") from None
+            if ingest.processing_state is lc.ProcessingState.CAPTURED:
+                await self._close(portal, bridge, message, lc.ClarificationReason.UNRECOGNIZED_COMMAND)
+        return {"resumo": text}
+
+    # ------------------------------------------------------------ cobranças enviadas
+
+    def cobrancas_abertas(self) -> list[dict[str, object]]:
+        """Cobranças enviadas que ainda não tiveram resposta registrada por aqui."""
+        return [
+            {
+                "codigo": charge.get("token"),
+                "enviada_em": _local_day(str(charge.get("sent_at"))),
+                "texto": str(charge.get("text", "")),
+            }
+            for charge in self._open_charges(self._journal.snapshot()["charges"])
+        ]
+
+    # ------------------------------------------------------------ cobrar
+
+    async def cobrar(self) -> dict[str, object]:
+        """Envia as cobranças liberadas pelo Portal. Nunca reenvia: envio incerto fica incerto."""
+        outcome: dict[str, object] = {"enviadas": 0, "incertas": 0}
+        async with self._open() as (portal, bridge):
+            await self._reconcile(portal, outcome)
+            if not msg.delivery_window_open(self._now()):
+                return {**outcome, "estado": "janela_fechada"}
+            blocked = await self._blocked()
+            if blocked is not None:
+                _note("cobrar_blocked", reason=blocked)
+                return {**outcome, "estado": blocked}
+            for _ in range(MAX_CHARGES_PER_RUN):
+                try:
+                    claimed = await self._repeat(
+                        lambda: portal.claim_due(self._worker(), limit=1, lease_seconds=LEASE_SECONDS)
+                    )
+                except lc.LicencasError as error:
+                    _note("claim_failed", code=error.code)
+                    return {**outcome, "estado": "portal_indisponivel"}
+                if not claimed.claims:
+                    estado = "janela_fechada" if claimed.next_window_at is not None else "sem_cobranca"
+                    return {**outcome, "estado": estado}
+                if not await self._charge(portal, bridge, claimed.claims[0], outcome):
+                    return {**outcome, "estado": "interrompido"}
+        return {**outcome, "estado": "limite_da_rodada"}
+
+    async def _blocked(self) -> str | None:
+        health = await self._health(self._config.bridge_url)
+        if health is None or health.get("status") != "connected":
+            return "bridge_desconectada"
+        durable = health.get("durable")
+        if isinstance(durable, Mapping) and durable.get("enabled") is True:
+            # Com o transporte durável ligado a bridge recusa o envio comum para o grupo.
+            return "durable_ligado"
+        return None
+
+    async def _owner_membership(self, bridge: Any, owner_jid: str | None) -> lc.OwnerMembership | None:
+        if owner_jid is None:
+            return None
+        participants = await bridge.participants()
+        if participants is None:
+            return None
+        verdict = participants.verdict(owner_jid, now=self._now().timestamp())
+        if verdict.kind is lb.MembershipKind.MEMBER:
+            return lc.OwnerMembership(owner_jid, True, participants.checked_at)
+        if verdict.kind is lb.MembershipKind.NOT_MEMBER:
+            return lc.OwnerMembership(owner_jid, False, participants.checked_at)
+        return None
+
+    async def _charge(self, portal: Any, bridge: Any, claim: lc.Claim, outcome: dict[str, object]) -> bool:
+        """Uma cobrança, do preparo ao recibo. ``False`` interrompe a rodada."""
+        attempt = lc.AttemptRef(claim.job_id, claim.attempt_id, claim.fence)
+        membership = await self._owner_membership(bridge, claim.owner_jid)
+        try:
+            intent = await self._repeat(lambda: portal.prepare_intent(self._worker(), attempt, membership))
+        except lc.LicencasError as error:
+            # Sem intent nada foi prometido: a lease vence sozinha e a cobrança volta a ser liberada.
+            _note("prepare_failed", code=error.code)
+            return False
+        late = self._now() >= datetime.fromisoformat(intent.send_before) - SEND_MARGIN
+        unfit = (
+            late
+            or not msg.delivery_window_open(self._now())
+            or len(intent.text) > msg.MAX_OUTBOUND_CHARS
+            or intent.correlation_token not in intent.text
+            or intent.group_jid != self._group
+        )
+        if unfit:
+            _note("send_refused", late=late)
+            await self._settle_unknown(portal, attempt, lc.DeliveryUnknownReason.SEND_DEADLINE_EXCEEDED, outcome)
+            return False
+        message_ids = await self._send(self._config.bridge_url, self._group, intent.text)
+        if message_ids is None:
+            _note("send_unknown")
+            await self._settle_unknown(portal, attempt, lc.DeliveryUnknownReason.TRANSPORT_ERROR, outcome)
+            return False
+        accepted_at = _micros(self._now())
+        pending = {
+            "job_id": claim.job_id,
+            "attempt_id": claim.attempt_id,
+            "fence": claim.fence,
+            "intent_hash": intent.intent_hash,
+            "message_ids": list(message_ids),
+            "accepted_at": accepted_at,
+            "token": intent.correlation_token,
+            "text": intent.text,
+        }
+        try:
+            self._journal.add_pending(pending)
+        except (GestorError, OSError):
+            _note("journal_failed")  # a mensagem saiu; segue para confirmar agora mesmo
+        outcome["enviadas"] = int(outcome["enviadas"]) + 1  # type: ignore[call-overload]
+        return await self._confirm(portal, pending)
+
+    async def _confirm(self, portal: Any, pending: Mapping[str, Any]) -> bool:
+        """Leva ao Portal o recibo de uma mensagem que saiu. Falhou: fica pendente para a próxima rodada."""
+        attempt = lc.AttemptRef(pending["job_id"], pending["attempt_id"], pending["fence"])
+        receipt = lc.ConfirmedReceipt(
+            message_ids=tuple(pending["message_ids"]),
+            accepted_at=pending["accepted_at"],
+            intent_hash=pending["intent_hash"],
+        )
+        try:
+            await self._repeat(lambda: portal.confirm_receipt(self._worker(), attempt, receipt))
+        except lc.LicencasRejectedError as error:
+            # O Portal não aceita mais este recibo (tentativa superada, epoch antigo): não adianta insistir.
+            _note("confirm_refused", status=error.status, code=error.code)
+            self._settle(pending, sent=True)
+            return False
+        except lc.LicencasError as error:
+            _note("confirm_pending", code=error.code)
+            return False
+        self._settle(pending, sent=True)
+        return True
+
+    def _settle(self, pending: Mapping[str, Any], *, sent: bool) -> None:
+        charge = None
+        if sent:
+            charge = {
+                "token": pending["token"],
+                "message_ids": list(pending["message_ids"]),
+                "text": pending["text"],
+                "sent_at": pending["accepted_at"],
+                "answered_at": None,
+            }
+        with contextlib.suppress(GestorError, OSError):
+            self._journal.settle(pending["attempt_id"], charge)
+
+    async def _settle_unknown(
+        self, portal: Any, attempt: lc.AttemptRef, reason: lc.DeliveryUnknownReason, outcome: dict[str, object]
+    ) -> None:
+        outcome["incertas"] = int(outcome["incertas"]) + 1  # type: ignore[call-overload]
+        try:
+            await self._repeat(
+                lambda: portal.confirm_receipt(self._worker(), attempt, lc.DeliveryUnknownReceipt(reason))
+            )
+        except lc.LicencasError as error:
+            # O Portal marca a incerteza sozinho quando a lease do intent vencer.
+            _note("unknown_not_recorded", code=error.code)
+
+    async def _reconcile(self, portal: Any, outcome: dict[str, object]) -> None:
+        """Recibos de mensagens que saíram e ainda não chegaram ao Portal."""
+        try:
+            pending = self._journal.snapshot()["pending"]
+        except GestorError:
+            return
+        for entry in pending:
+            try:
+                await self._confirm(portal, entry)
+            except (KeyError, TypeError, ValueError):
+                _note("pending_malformed")
+
+
+# ---------------------------------------------------------------- linha de comando (timer)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    if args != ["cobrar"]:
+        print("uso: python -m gateway.licencas_gestor cobrar", file=sys.stderr)
+        return 64
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
+    try:
+        result = asyncio.run(Gestor(load_config()).cobrar())
+    except GestorError as error:
+        print(json.dumps({"estado": "indisponivel", "codigo": error.code}))
+        return 0 if error.code == "desligado" else 3
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

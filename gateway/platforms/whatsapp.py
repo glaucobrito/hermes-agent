@@ -1204,7 +1204,16 @@ class WhatsAppAdapter(BasePlatformAdapter):
                 chat_type=chat_type,
                 user_id=data.get("senderId"),
                 user_name=data.get("senderName"),
+                # Group tools that act on "the message being answered" (Licenças)
+                # find it by this id; DMs keep the source they always had.
+                message_id=data.get("messageId") if is_group else None,
             )
+            if is_group:
+                try:
+                    from gateway import licencas_gestor
+                    licencas_gestor.remember_group_message(data)
+                except Exception as e:
+                    print(f"[{self.name}] Could not remember group message: {e}", flush=True)
             
             # Download media URLs to the local cache so agent tools
             # can access them reliably regardless of URL expiration.

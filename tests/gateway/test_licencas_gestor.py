@@ -1,0 +1,941 @@
+"""Hermes como gestor do grupo de Licenças: registro de resposta, consulta e ciclo de cobrança."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+import gateway.licencas_bridge as lb
+import gateway.licencas_client as lc
+import gateway.licencas_connector_config as cc
+import gateway.licencas_gestor as lg
+
+GROUP = "120363433458879409@g.us"
+OTHER_GROUP = "120363000000000001@g.us"
+INSTANCE = "5527990000041@s.whatsapp.net"
+ANA = "5527990000052@s.whatsapp.net"
+STRANGER = "5527990000099@s.whatsapp.net"
+TOKEN = "a1" * 20
+OTHER_TOKEN = "b2" * 20
+CHARGE_ID = "3EB0CHARGE0000000001"
+JOB = "11111111-1111-4111-8111-111111111111"
+ATTEMPT = "22222222-2222-4222-8222-222222222222"
+DOC = "33333333-3333-4333-8333-333333333333"
+FOLLOWUP = "44444444-4444-4444-8444-444444444444"
+EVENT = "55555555-5555-4555-8555-555555555555"
+# Segunda-feira 30/11/2026, 10:00 em Brasília: janela aberta.
+OPEN = datetime(2026, 11, 30, 13, 0, 0, tzinfo=UTC)
+# Domingo à noite: janela fechada.
+CLOSED = datetime(2026, 11, 30, 2, 0, 0, tzinfo=UTC)
+
+
+def make_config(*, enabled: bool = True) -> cc.ConnectorConfig:
+    client = lc.LicencasClientConfig(
+        endpoint="https://licencas.invalid/functions/v1/licencas-api",
+        signed_pathname="/licencas-api",
+        capability="synthetic-capability-" + "0" * 32,
+        hmac_key=bytes(range(32)),
+        key_id="k1",
+        principal_id="hermes-licencas-pilot",
+        instance_id=INSTANCE,
+        policy_id="0a0a0a0a-1111-4222-8333-444444444444",
+        group_jid=GROUP,
+        policy_epoch=5,
+        account_binding_hash=lb.account_binding_hash(INSTANCE),
+    )
+    return cc.ConnectorConfig(client=client, enabled=enabled, bridge_url="http://127.0.0.1:3000", state_dir="/var/lib/x")
+
+
+def rejected(status: int, code: str) -> lc.LicencasRejectedError:
+    return lc.LicencasRejectedError(operation="op", request_id=None, status=status, code=code)
+
+
+def unavailable() -> lc.LicencasUnavailableError:
+    return lc.LicencasUnavailableError(operation="op", request_id=None, status=503, code="unavailable")
+
+
+class Clock:
+    def __init__(self, now: datetime = OPEN) -> None:
+        self.now = now
+
+    def __call__(self) -> datetime:
+        return self.now
+
+
+class FakeBridge:
+    def __init__(self, clock: Clock, members: tuple[str, ...] = (ANA, INSTANCE)) -> None:
+        self.clock = clock
+        self.members = members
+        self.available = True
+        self.closed = False
+        self.checks = 0
+
+    def _participants(self) -> lb.Participants:
+        now = self.clock()
+        return lb.Participants(
+            jids=frozenset(self.members), checked_at=now.strftime("%Y-%m-%dT%H:%M:%S.%fZ"), checked_epoch=now.timestamp()
+        )
+
+    async def membership(self, actor_jid: str) -> lb.MembershipVerdict:
+        self.checks += 1
+        if not self.available:
+            return lb.MembershipVerdict(lb.MembershipKind.UNAVAILABLE, None, "unreachable")
+        return self._participants().verdict(actor_jid, now=self.clock().timestamp())
+
+    async def participants(self) -> lb.Participants | None:
+        return self._participants() if self.available else None
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+class FakePortal:
+    """Registra cada chamada e devolve os DTOs do cliente real. ``fail[op]`` é uma fila de exceções."""
+
+    def __init__(self, clock: Clock) -> None:
+        self.clock = clock
+        self.calls: list[tuple] = []
+        self.fail: dict[str, list[Exception]] = {}
+        self.state = lc.ProcessingState.CAPTURED
+        self.claims: list[lc.Claim] = []
+        self.next_window_at: str | None = None
+        self.pages: list[lc.FollowupPage] = [lc.FollowupPage(items=(), next_cursor=None)]
+        self.intent_text = f"Cobrança do alvará X.\nCódigo: {TOKEN}"
+        self.send_before_seconds = 5.0
+        self.next_contact: lc.ScheduledContact | None = None
+        self.closed = False
+
+    def _maybe_fail(self, op: str) -> None:
+        queue = self.fail.get(op)
+        if queue:
+            raise queue.pop(0)
+
+    def ops(self) -> list[str]:
+        return [call[0] for call in self.calls]
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+    async def ingest_envelope(self, actor, envelope):
+        self.calls.append(("ingest", actor, envelope))
+        self._maybe_fail("ingest")
+        return lc.IngestReceipt(
+            outcome=lc.IngestOutcome.CAPTURED,
+            event_id=EVENT,
+            envelope_id=actor.envelope_id,
+            processing_state=self.state,
+            identity_state=lc.IdentityState.TRANSPORT_ATTESTED,
+        )
+
+    async def record_reply(self, actor, disposition):
+        self.calls.append(("record", actor, disposition))
+        self._maybe_fail("record")
+        if isinstance(disposition, lc.NeedsClarification):
+            return lc.ClarificationReceipt(
+                outcome=lc.ClarificationOutcome.NEEDS_CLARIFICATION,
+                envelope_id=actor.envelope_id,
+                event_id=EVENT,
+                processing_state=lc.ProcessingState.NEEDS_CLARIFICATION,
+                reason=disposition.reason,
+                recorded_at="2026-11-30T13:00:00.000000Z",
+            )
+        schedule = disposition.patch.next_contact
+        contact = self.next_contact
+        if contact is None and isinstance(schedule, lc.NextContactSchedule):
+            contact = lc.ScheduledContact(job_id=JOB, due_at=schedule.due_at)
+        return lc.AppliedReceipt(
+            outcome=lc.ApplyOutcome.APPLIED,
+            document_id=DOC,
+            followup_id=FOLLOWUP,
+            event_ids=(EVENT,),
+            revision=2,
+            agenda_effect=lc.AgendaEffect.SCHEDULED if contact else lc.AgendaEffect.UNCHANGED,
+            current_next_contact=contact,
+            recorded_at="2026-11-30T13:00:00.000000Z",
+            envelope_id=actor.envelope_id,
+            identity_state=lc.IdentityState.TRANSPORT_ATTESTED,
+        )
+
+    async def query_followups(self, actor, followup_filter, *, limit, cursor):
+        self.calls.append(("query", actor, cursor))
+        self._maybe_fail("query")
+        return self.pages[0 if cursor is None else int(cursor)]
+
+    async def claim_due(self, worker, *, limit, lease_seconds):
+        self.calls.append(("claim", limit, lease_seconds))
+        self._maybe_fail("claim")
+        if self.claims:
+            return lc.ClaimResult(claims=(self.claims.pop(0),), next_window_at=None)
+        return lc.ClaimResult(claims=(), next_window_at=self.next_window_at)
+
+    async def prepare_intent(self, worker, attempt, membership):
+        self.calls.append(("prepare", attempt, membership))
+        self._maybe_fail("prepare")
+        now = self.clock()
+        return lc.PreparedIntent(
+            attempt_id=attempt.attempt_id,
+            fence=attempt.fence,
+            lease_until=(now + timedelta(seconds=60)).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+            send_before=(now + timedelta(seconds=self.send_before_seconds)).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+            intent_hash="c3" * 32,
+            group_jid=GROUP,
+            mention_jid=None,
+            text=self.intent_text,
+            correlation_token=TOKEN,
+        )
+
+    async def confirm_receipt(self, worker, attempt, receipt):
+        self.calls.append(("confirm", attempt, receipt))
+        self._maybe_fail("confirm")
+        confirmed = isinstance(receipt, lc.ConfirmedReceipt)
+        return lc.ReceiptConfirmation(
+            outcome=lc.ReceiptOutcome.CONFIRMED if confirmed else lc.ReceiptOutcome.RECORDED_UNKNOWN,
+            state=lc.ReceiptState.CONFIRMED if confirmed else lc.ReceiptState.DELIVERY_UNKNOWN,
+            event_id=EVENT,
+            message_ids=receipt.message_ids if confirmed else (),
+        )
+
+
+class World:
+    def __init__(self, tmp_path, now: datetime = OPEN) -> None:
+        self.clock = Clock(now)
+        self.portal = FakePortal(self.clock)
+        self.bridge = FakeBridge(self.clock)
+        self.journal = lg.Journal(tmp_path / "licencas-gestor")
+        self.sent: list[tuple[str, str]] = []
+        self.send_result: tuple[str, ...] | None = (CHARGE_ID,)
+        self.health: dict | None = {"status": "connected", "durable": {"enabled": False}}
+        self.slept: list[float] = []
+
+    async def _send(self, bridge_url, chat_id, text):
+        self.sent.append((chat_id, text))
+        return self.send_result
+
+    async def _health(self, bridge_url):
+        return self.health
+
+    async def _sleep(self, seconds):
+        self.slept.append(seconds)
+
+    def gestor(self) -> lg.Gestor:
+        return lg.Gestor(
+            make_config(),
+            journal=self.journal,
+            portal=lambda: self.portal,
+            bridge=lambda: self.bridge,
+            send=self._send,
+            health=self._health,
+            now=self.clock,
+            sleep=self._sleep,
+        )
+
+    def charge_sent(self, token: str = TOKEN, message_id: str = CHARGE_ID, days_ago: int = 0) -> None:
+        sent_at = (self.clock() - timedelta(days=days_ago)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        self.journal.settle(
+            "none",
+            {"token": token, "message_ids": [message_id], "text": f"Cobrança {token[:4]}", "sent_at": sent_at,
+             "answered_at": None},
+        )
+
+    def claim(self, n: int = 1) -> None:
+        for index in range(n):
+            self.portal.claims.append(
+                lc.Claim(
+                    job_id=JOB, attempt_id=ATTEMPT[:-1] + str(index), fence=index + 1,
+                    lease_until="2026-11-30T13:01:00.000000Z", followup_id=FOLLOWUP, revision=1, epoch=5,
+                    owner_jid=None,
+                )
+            )
+
+
+@pytest.fixture
+def world(tmp_path) -> World:
+    return World(tmp_path)
+
+
+def message(text: str = "estou vendo com a prefeitura", *, quote: str | None = CHARGE_ID, sender: str = ANA,
+            chat: str = GROUP, message_id: str = "3EB0REPLY00000000001") -> lg.GroupMessage:
+    return lg.GroupMessage(
+        chat_id=chat, message_id=message_id, sender_jid=sender, sender_name="Ana", text=text,
+        sent_at=OPEN - timedelta(seconds=3), received_at=OPEN - timedelta(seconds=2),
+        quote_id=quote, quote_actor=INSTANCE if quote else None,
+    )
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+# ---------------------------------------------------------------- registrar
+
+
+def test_reply_quoting_the_charge_is_recorded_once_with_summary_and_return_date(world):
+    world.charge_sent()
+
+    result = run(world.gestor().registrar(message(), resumo="Aguardando a prefeitura.", retorno_em_dias=15))
+
+    assert world.portal.ops() == ["ingest", "record"]
+    _, actor, envelope = world.portal.calls[0]
+    assert actor.actor_jid == ANA and actor.wa_message_id == "3EB0REPLY00000000001"
+    assert actor.membership.is_current_member is True
+    assert actor.phone is not None and actor.phone.e164 == "+5527990000052"
+    assert envelope.text == "estou vendo com a prefeitura" and envelope.quote_message_id == CHARGE_ID
+    _, record_actor, disposition = world.portal.calls[1]
+    assert record_actor.envelope_id == actor.envelope_id
+    assert disposition.correlation == lc.ReplyCorrelation(quote_message_id=CHARGE_ID, token=TOKEN)
+    assert disposition.patch.blocker_summary == "Aguardando a prefeitura."
+    assert disposition.patch.operational_status is lc.UNSET
+    assert disposition.patch.next_contact == lc.NextContactSchedule(
+        due_at="2026-12-15T07:30:00-03:00", timezone="America/Sao_Paulo"
+    )
+    assert result == {"registrado": True, "ja_estava_registrado": False, "proxima_cobranca": "15/12/2026"}
+    assert world.journal.snapshot()["charges"][0]["answered_at"] is not None
+    assert world.portal.closed and world.bridge.closed
+
+
+def test_envelope_id_is_stable_per_message_and_differs_between_messages(world):
+    world.charge_sent()
+    gestor = world.gestor()
+
+    run(gestor.registrar(message(), resumo="Primeira."))
+    run(gestor.registrar(message(), resumo="Primeira."))
+    run(gestor.registrar(message(message_id="3EB0REPLY00000000002"), resumo="Outra."))
+
+    ids = [call[1].envelope_id for call in world.portal.calls if call[0] == "ingest"]
+    assert ids[0] == ids[1] != ids[2]
+    assert all(len(i) == 64 for i in ids)
+
+
+def test_summary_without_date_keeps_the_agenda_untouched(world):
+    world.charge_sent()
+
+    result = run(world.gestor().registrar(message(), resumo="Protocolo feito.", situacao="aguardando_orgao_publico"))
+
+    patch = world.portal.calls[1][2].patch
+    assert patch.next_contact is lc.UNSET
+    assert patch.operational_status is lc.OperationalStatus.WAITING_PUBLIC_AGENCY
+    assert result["proxima_cobranca"] is None
+
+
+def test_unquoted_reply_uses_the_only_open_charge(world):
+    world.charge_sent()
+
+    run(world.gestor().registrar(message("15 dias", quote=None), resumo="Retornar em 15 dias.", retorno_em_dias=15))
+
+    assert world.portal.calls[1][2].correlation == lc.ReplyCorrelation(quote_message_id=None, token=TOKEN)
+
+
+def test_unquoted_reply_with_several_open_charges_needs_the_code(world):
+    world.charge_sent()
+    world.charge_sent(OTHER_TOKEN, "3EB0CHARGE0000000002")
+    gestor = world.gestor()
+
+    with pytest.raises(lg.GestorError) as error:
+        run(gestor.registrar(message(quote=None), resumo="Em andamento."))
+    assert error.value.code == "cobranca_ambigua"
+    assert world.portal.calls == []
+
+    run(gestor.registrar(message(quote=None), resumo="Em andamento.", codigo=OTHER_TOKEN))
+    assert world.portal.calls[1][2].correlation.token == OTHER_TOKEN
+
+
+def test_code_typed_in_the_message_identifies_the_charge(world):
+    world.charge_sent()
+    world.charge_sent(OTHER_TOKEN, "3EB0CHARGE0000000002")
+
+    run(world.gestor().registrar(message(f"sobre {OTHER_TOKEN}: ok", quote=None), resumo="Ok."))
+
+    assert world.portal.calls[1][2].correlation.token == OTHER_TOKEN
+
+
+def test_quote_of_a_message_that_is_not_a_charge_is_not_used_as_correlation(world):
+    world.charge_sent()
+
+    run(world.gestor().registrar(message(quote="3EB0SOMEONEELSE00001"), resumo="Em andamento."))
+
+    assert world.portal.calls[1][2].correlation == lc.ReplyCorrelation(quote_message_id=None, token=TOKEN)
+
+
+def test_answered_and_old_charges_are_not_open(world):
+    world.charge_sent(days_ago=31)
+    gestor = world.gestor()
+
+    with pytest.raises(lg.GestorError) as error:
+        run(gestor.registrar(message(quote=None), resumo="Em andamento."))
+    assert error.value.code == "sem_cobranca_aberta"
+
+    world.charge_sent(OTHER_TOKEN, "3EB0CHARGE0000000002")
+    run(gestor.registrar(message(quote=None), resumo="Em andamento."))
+    assert gestor.cobrancas_abertas() == []
+
+
+@pytest.mark.parametrize(
+    "kwargs, code",
+    [
+        ({"resumo": ""}, "resumo_invalido"),
+        ({"resumo": None}, "resumo_invalido"),
+        ({"resumo": "x" * 2001}, "resumo_invalido"),
+        ({"resumo": "Ok.", "retorno_em_dias": 0}, "retorno_invalido"),
+        ({"resumo": "Ok.", "retorno_em_dias": 366}, "retorno_invalido"),
+        ({"resumo": "Ok.", "retorno_em_dias": "15"}, "retorno_invalido"),
+        ({"resumo": "Ok.", "retorno_em_dias": True}, "retorno_invalido"),
+        ({"resumo": "Ok.", "situacao": "concluido"}, "situacao_invalida"),
+        ({"resumo": "Ok.", "situacao": "completed"}, "situacao_invalida"),
+        ({"resumo": "Ok.", "situacao": "no_action_needed"}, "situacao_invalida"),
+        ({"resumo": "Ok.", "codigo": "curto"}, "codigo_invalido"),
+    ],
+)
+def test_invalid_input_never_reaches_the_portal(world, kwargs, code):
+    world.charge_sent()
+    target = message(quote=None) if "codigo" in kwargs else message()
+
+    with pytest.raises(lg.GestorError) as error:
+        run(world.gestor().registrar(target, **kwargs))
+
+    assert error.value.code == code
+    assert world.portal.calls == []
+
+
+@pytest.mark.parametrize(
+    "arrange, code",
+    [
+        (lambda w: setattr(w.bridge, "members", (INSTANCE, STRANGER)), "nao_participante"),
+        (lambda w: setattr(w.bridge, "available", False), "participacao_indisponivel"),
+    ],
+)
+def test_sender_must_be_an_attested_member_of_the_group(world, arrange, code):
+    world.charge_sent()
+    arrange(world)
+
+    with pytest.raises(lg.GestorError) as error:
+        run(world.gestor().registrar(message(), resumo="Em andamento."))
+
+    assert error.value.code == code
+    assert world.portal.calls == []
+
+
+def test_message_from_another_chat_is_refused(world):
+    world.charge_sent()
+
+    with pytest.raises(lg.GestorError) as error:
+        run(world.gestor().registrar(message(chat=OTHER_GROUP), resumo="Em andamento."))
+
+    assert error.value.code == "fora_do_grupo"
+    assert world.portal.calls == []
+
+
+@pytest.mark.parametrize(
+    "refusal, code, closes_as",
+    [
+        (rejected(409, "correlation_stale"), "cobranca_ja_respondida", lc.ClarificationReason.CORRELATION_STALE),
+        (rejected(409, "cycle_conflict"), "cobranca_ja_respondida", lc.ClarificationReason.CORRELATION_STALE),
+        (rejected(400, "invalid_correlation"), "cobranca_nao_identificada", lc.ClarificationReason.CORRELATION_INVALID),
+        (rejected(400, "invalid_date"), "dados_recusados", lc.ClarificationReason.PATCH_REJECTED),
+        (rejected(403, "forbidden_authority"), "portal_indisponivel", None),
+        (rejected(409, "message_reused"), "mensagem_ja_usada", None),
+        (rejected(422, "something_new"), "portal_recusou", None),
+    ],
+)
+def test_portal_refusal_is_reported_and_the_capture_is_closed(world, refusal, code, closes_as):
+    world.charge_sent()
+    world.portal.fail["record"] = [refusal]
+
+    with pytest.raises(lg.GestorError) as error:
+        run(world.gestor().registrar(message(), resumo="Em andamento.", retorno_em_dias=10))
+
+    assert error.value.code == code
+    closing = [c[2] for c in world.portal.calls[2:] if c[0] == "record"]
+    assert closing == ([lc.NeedsClarification(closes_as)] if closes_as else [])
+    assert world.journal.snapshot()["charges"][0]["answered_at"] is None
+
+
+def test_portal_outage_records_nothing_and_says_so(world):
+    world.charge_sent()
+    world.portal.fail["ingest"] = [unavailable()]
+
+    with pytest.raises(lg.GestorError) as error:
+        run(world.gestor().registrar(message(), resumo="Em andamento."))
+
+    assert error.value.code == "portal_indisponivel"
+    assert world.portal.ops() == ["ingest"]
+
+
+def test_busy_portal_is_retried_with_a_fresh_attestation(world):
+    world.charge_sent()
+    busy = lc.LicencasBusyError(operation="op", request_id=None, status=409, code="busy")
+    world.portal.fail["record"] = [busy, busy]
+
+    run(world.gestor().registrar(message(), resumo="Em andamento."))
+
+    assert world.portal.ops() == ["ingest", "record", "record", "record"]
+    assert world.slept == [0.5, 1.0]
+    assert world.bridge.checks == 4
+
+
+# ---------------------------------------------------------------- consultar
+
+
+def _item(status: lc.OperationalStatus) -> lc.FollowupItem:
+    return lc.FollowupItem(
+        document_id=DOC, followup_id=FOLLOWUP, revision=1, operational_status=status, risk_level=lc.RiskLevel.LOW,
+        owner_display_name=None, identity_state=None, next_action=None, next_action_due_at=None,
+        current_next_contact=None,
+    )
+
+
+def test_summary_collects_every_page_and_closes_the_capture(world):
+    world.portal.pages = [
+        lc.FollowupPage(items=(_item(lc.OperationalStatus.IN_PROGRESS),), next_cursor="1"),
+        lc.FollowupPage(items=(_item(lc.OperationalStatus.BLOCKED),), next_cursor=None),
+    ]
+
+    result = run(world.gestor().consultar(message("resumo", quote=None)))
+
+    assert world.portal.ops() == ["ingest", "query", "query", "record"]
+    assert "Documentos na fila: 2" in result["resumo"]
+    assert world.portal.calls[-1][2] == lc.NeedsClarification(lc.ClarificationReason.UNRECOGNIZED_COMMAND)
+
+
+def test_summary_does_not_reclose_a_message_already_applied(world):
+    world.portal.state = lc.ProcessingState.APPLIED
+
+    run(world.gestor().consultar(message("resumo", quote=None)))
+
+    assert world.portal.ops() == ["ingest", "query"]
+
+
+def test_summary_failure_is_reported(world):
+    world.portal.fail["query"] = [unavailable()]
+
+    with pytest.raises(lg.GestorError) as error:
+        run(world.gestor().consultar(message("resumo", quote=None)))
+
+    assert error.value.code == "portal_indisponivel"
+
+
+# ---------------------------------------------------------------- cobrar
+
+
+def test_charge_goes_out_and_the_receipt_reaches_the_portal(world):
+    world.claim()
+
+    result = run(world.gestor().cobrar())
+
+    assert world.portal.ops() == ["claim", "prepare", "confirm", "claim"]
+    assert world.portal.calls[0] == ("claim", 1, 60)
+    assert world.sent == [(GROUP, world.portal.intent_text)]
+    _, attempt, receipt = world.portal.calls[2]
+    assert attempt == lc.AttemptRef(JOB, ATTEMPT[:-1] + "0", 1)
+    assert isinstance(receipt, lc.ConfirmedReceipt)
+    assert receipt.message_ids == (CHARGE_ID,) and receipt.intent_hash == "c3" * 32
+    assert result == {"enviadas": 1, "incertas": 0, "estado": "sem_cobranca"}
+    journal = world.journal.snapshot()
+    assert journal["pending"] == []
+    assert journal["charges"][0]["token"] == TOKEN and journal["charges"][0]["message_ids"] == [CHARGE_ID]
+    assert world.gestor().cobrancas_abertas()[0]["codigo"] == TOKEN
+
+
+def test_closed_window_never_calls_the_portal(tmp_path):
+    world = World(tmp_path, now=CLOSED)
+    world.claim()
+
+    assert run(world.gestor().cobrar()) == {"enviadas": 0, "incertas": 0, "estado": "janela_fechada"}
+    assert world.portal.calls == [] and world.sent == []
+
+
+def test_portal_window_answer_is_respected(world):
+    world.portal.next_window_at = "2026-12-01T10:30:00.000000Z"
+
+    assert run(world.gestor().cobrar())["estado"] == "janela_fechada"
+    assert world.sent == []
+
+
+@pytest.mark.parametrize(
+    "health, state",
+    [
+        (None, "bridge_desconectada"),
+        ({"status": "disconnected"}, "bridge_desconectada"),
+        ({"status": "connected", "durable": {"enabled": True}}, "durable_ligado"),
+    ],
+)
+def test_nothing_is_claimed_when_the_bridge_cannot_send(world, health, state):
+    world.claim()
+    world.health = health
+
+    assert run(world.gestor().cobrar())["estado"] == state
+    assert world.portal.calls == [] and world.sent == []
+
+
+def test_uncertain_send_is_recorded_as_unknown_and_never_resent(world):
+    world.claim(2)
+    world.send_result = None
+
+    result = run(world.gestor().cobrar())
+
+    assert world.portal.ops() == ["claim", "prepare", "confirm"]
+    assert world.portal.calls[2][2] == lc.DeliveryUnknownReceipt(lc.DeliveryUnknownReason.TRANSPORT_ERROR)
+    assert len(world.sent) == 1
+    assert result == {"enviadas": 0, "incertas": 1, "estado": "interrompido"}
+    assert world.journal.snapshot() == {"charges": [], "pending": []}
+
+
+def test_missed_deadline_sends_nothing(world):
+    world.claim()
+    world.portal.send_before_seconds = 0.2
+
+    result = run(world.gestor().cobrar())
+
+    assert world.sent == []
+    assert world.portal.calls[2][2] == lc.DeliveryUnknownReceipt(lc.DeliveryUnknownReason.SEND_DEADLINE_EXCEEDED)
+    assert result["incertas"] == 1
+
+
+def test_text_without_its_code_is_not_sent(world):
+    world.claim()
+    world.portal.intent_text = "Cobrança sem código."
+
+    run(world.gestor().cobrar())
+
+    assert world.sent == []
+
+
+def test_failed_prepare_sends_nothing_and_promises_nothing(world):
+    world.claim()
+    world.portal.fail["prepare"] = [rejected(409, "revision_conflict")]
+
+    result = run(world.gestor().cobrar())
+
+    assert world.portal.ops() == ["claim", "prepare"]
+    assert world.sent == []
+    assert result == {"enviadas": 0, "incertas": 0, "estado": "interrompido"}
+
+
+def test_receipt_that_could_not_be_confirmed_is_retried_next_run_without_resending(world):
+    world.claim()
+    world.portal.fail["confirm"] = [unavailable()]
+
+    first = run(world.gestor().cobrar())
+
+    assert first == {"enviadas": 1, "incertas": 0, "estado": "interrompido"}
+    pending = world.journal.snapshot()["pending"]
+    assert len(pending) == 1 and pending[0]["message_ids"] == [CHARGE_ID]
+
+    second = run(world.gestor().cobrar())
+
+    assert len(world.sent) == 1, "the message is never sent twice"
+    confirms = [c for c in world.portal.calls if c[0] == "confirm"]
+    assert confirms[0][2] == confirms[1][2]
+    assert second == {"enviadas": 0, "incertas": 0, "estado": "sem_cobranca"}
+    journal = world.journal.snapshot()
+    assert journal["pending"] == [] and journal["charges"][0]["token"] == TOKEN
+
+
+def test_pending_receipt_is_confirmed_even_with_the_window_closed(world):
+    world.claim()
+    world.portal.fail["confirm"] = [unavailable()]
+    run(world.gestor().cobrar())
+    world.clock.now = CLOSED + timedelta(days=1)
+
+    assert run(world.gestor().cobrar())["estado"] == "janela_fechada"
+    assert world.journal.snapshot()["pending"] == []
+
+
+def test_receipt_the_portal_no_longer_accepts_stops_being_retried(world):
+    world.claim()
+    world.portal.fail["confirm"] = [rejected(409, "fence_stale")]
+
+    run(world.gestor().cobrar())
+
+    journal = world.journal.snapshot()
+    assert journal["pending"] == [] and len(journal["charges"]) == 1
+
+
+def test_a_run_sends_at_most_three_charges(world):
+    world.claim(5)
+    world.portal.intent_text = f"Cobrança.\nCódigo: {TOKEN}"
+
+    result = run(world.gestor().cobrar())
+
+    assert len(world.sent) == 3
+    assert result == {"enviadas": 3, "incertas": 0, "estado": "limite_da_rodada"}
+
+
+def test_claim_failure_stops_the_run(world):
+    world.portal.fail["claim"] = [unavailable()]
+
+    assert run(world.gestor().cobrar())["estado"] == "portal_indisponivel"
+
+
+# ---------------------------------------------------------------- diário
+
+
+def test_journal_keeps_the_last_charges_and_private_permissions(world):
+    for index in range(lg.JOURNAL_KEEP + 5):
+        world.charge_sent(token=f"{index:040x}", message_id=f"3EB0CHARGE{index:010d}")
+
+    charges = world.journal.snapshot()["charges"]
+    directory = world.journal._dir
+
+    assert len(charges) == lg.JOURNAL_KEEP and charges[-1]["token"] == f"{lg.JOURNAL_KEEP + 4:040x}"
+    assert (directory.stat().st_mode & 0o777) == 0o700
+    assert ((directory / "cobrancas.json").stat().st_mode & 0o777) == 0o600
+
+
+def test_unreadable_journal_is_an_error_not_an_empty_list(world):
+    world.charge_sent()
+    (world.journal._dir / "cobrancas.json").write_text("{quebrado", encoding="utf-8")
+
+    with pytest.raises(lg.GestorError) as error:
+        world.gestor().cobrancas_abertas()
+    assert error.value.code == "diario"
+
+
+# ---------------------------------------------------------------- mensagens recentes
+
+
+def _raw(**changes):
+    data = {
+        "messageId": "3EB0REPLY00000000001", "chatId": GROUP, "senderId": ANA, "senderName": "Ana\x07 Lima",
+        "isGroup": True, "body": "ok", "quotedMessageId": CHARGE_ID, "quotedParticipant": INSTANCE,
+        "timestamp": 1795870800,
+    }
+    data.update(changes)
+    return data
+
+
+def test_group_message_is_remembered_with_the_transport_facts():
+    lg._recent.clear()
+
+    lg.remember_group_message(_raw())
+    found = lg.recent_message(GROUP, "3EB0REPLY00000000001")
+
+    assert found is not None
+    assert (found.sender_jid, found.sender_name, found.text) == (ANA, "Ana  Lima", "ok")
+    assert (found.quote_id, found.quote_actor) == (CHARGE_ID, INSTANCE)
+    assert found.sent_at == datetime.fromtimestamp(1795870800, UTC)
+    assert lg.recent_message(OTHER_GROUP, "3EB0REPLY00000000001") is None
+
+
+@pytest.mark.parametrize(
+    "timestamp, expected",
+    [
+        ({"low": 1795870800, "high": 0, "unsigned": True}, 1795870800),
+        ("1795870800", 1795870800),
+        (1795870800.7, 1795870800),
+    ],
+)
+def test_provider_timestamp_shapes(timestamp, expected):
+    lg._recent.clear()
+    lg.remember_group_message(_raw(timestamp=timestamp))
+
+    assert lg.recent_message(GROUP, "3EB0REPLY00000000001").sent_at == datetime.fromtimestamp(expected, UTC)
+
+
+@pytest.mark.parametrize("bad", [None, True, {"low": "x"}, "abc", 10**30])
+def test_bad_provider_timestamp_falls_back_to_arrival(bad):
+    lg._recent.clear()
+    lg.remember_group_message(_raw(timestamp=bad))
+
+    found = lg.recent_message(GROUP, "3EB0REPLY00000000001")
+    assert abs((found.sent_at - datetime.now(UTC)).total_seconds()) < 5
+
+
+def test_dms_and_malformed_events_are_not_remembered():
+    lg._recent.clear()
+
+    lg.remember_group_message(_raw(isGroup=False))
+    lg.remember_group_message(_raw(messageId=None))
+    lg.remember_group_message(_raw(senderId=5))
+
+    assert len(lg._recent) == 0
+
+
+def test_invalid_quote_is_dropped_and_memory_is_bounded():
+    lg._recent.clear()
+    lg.remember_group_message(_raw(quotedMessageId="x", quotedParticipant="not a jid"))
+    found = lg.recent_message(GROUP, "3EB0REPLY00000000001")
+    assert (found.quote_id, found.quote_actor) == (None, None)
+
+    for index in range(lg.RECENT_MESSAGES + 10):
+        lg.remember_group_message(_raw(messageId=f"3EB0REPLY{index:011d}"))
+    assert len(lg._recent) == lg.RECENT_MESSAGES
+    assert lg.recent_message(GROUP, "3EB0REPLY00000000001") is None
+
+
+# ---------------------------------------------------------------- configuração e linha de comando
+
+
+def test_missing_or_disabled_configuration_is_unavailable(monkeypatch, tmp_path):
+    monkeypatch.setenv(lg.CONFIG_ENV, str(tmp_path / "nope.json"))
+    assert lg.is_configured() is False
+    with pytest.raises(lg.GestorError) as error:
+        lg.load_config()
+    assert error.value.code == "config"
+
+    monkeypatch.setattr(lg.cc, "load_connector_config", lambda *a, **k: make_config(enabled=False))
+    with pytest.raises(lg.GestorError) as error:
+        lg.load_config()
+    assert error.value.code == "desligado"
+
+
+def test_command_line_runs_one_charge_cycle(monkeypatch, capsys, tmp_path):
+    world = World(tmp_path)
+    world.claim()
+    ready = world.gestor()
+    monkeypatch.setattr(lg, "load_config", make_config)
+    monkeypatch.setattr(lg, "Gestor", lambda config: ready)
+
+    assert lg.main(["cobrar"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"enviadas": 1, "incertas": 0, "estado": "sem_cobranca"}
+    assert lg.main(["outra"]) == 64
+
+
+def test_command_line_with_the_integration_off_is_quiet(monkeypatch, capsys):
+    def off():
+        raise lg.GestorError("desligado", "x")
+
+    monkeypatch.setattr(lg, "load_config", off)
+
+    assert lg.main(["cobrar"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"estado": "indisponivel", "codigo": "desligado"}
+
+
+# ---------------------------------------------------------------- com o cliente REAL do Portal
+# O Portal falso acima aceita qualquer coisa. Aqui o cliente de verdade valida cada campo que o
+# gestor monta (JIDs, ids, instantes, recibo) antes de assinar o pedido, contra uma Edge sintética.
+
+
+def _real_client_world(tmp_path):
+    import httpx
+
+    from tests.gateway.test_licencas_inbound import Clock as EpochClock
+    from tests.gateway.test_licencas_inbound import Facade
+
+    clock = EpochClock(OPEN)
+    facade = Facade([], clock)
+    world = World(tmp_path)
+    world.clock = clock
+    world.bridge = FakeBridge(clock)
+    world.facade = facade
+    config = make_config()
+
+    def gestor() -> lg.Gestor:
+        return lg.Gestor(
+            config,
+            journal=world.journal,
+            portal=lambda: lc.LicencasClient(
+                config.client, transport=httpx.MockTransport(facade.handler), clock=clock.epoch
+            ),
+            bridge=lambda: world.bridge,
+            send=world._send,
+            health=world._health,
+            now=clock,
+            sleep=world._sleep,
+        )
+
+    world.gestor = gestor
+    return world
+
+
+def test_real_client_accepts_what_registrar_builds(tmp_path):
+    world = _real_client_world(tmp_path)
+    world.charge_sent()
+
+    result = run(
+        world.gestor().registrar(
+            message(), resumo="Aguardando a prefeitura.", retorno_em_dias=15, situacao="aguardando_orgao_publico"
+        )
+    )
+
+    ingest, record = world.facade.calls
+    assert [ingest["operation"], record["operation"]] == ["ingestEnvelope", "recordReply"]
+    context = record["context"]
+    assert context["actor_jid"] == ANA and context["wa_message_id"] == "3EB0REPLY00000000001"
+    assert context["envelope_id"] == ingest["context"]["envelope_id"] and len(context["envelope_id"]) == 64
+    assert context["group_jid"] == GROUP and context["actor_is_current_member"] is True
+    assert context["phone_e164"] == "+5527990000052"
+    envelope = ingest["payload"]["envelope"]
+    assert envelope["text"] == "estou vendo com a prefeitura"
+    assert envelope["quote_message_id"] == CHARGE_ID and envelope["quote_actor_jid"] == INSTANCE
+    assert record["payload"]["correlation"] == {"quote_message_id": CHARGE_ID, "token": TOKEN}
+    assert record["payload"]["patch"] == {
+        "operational_status": "waiting_public_agency",
+        "blocker_summary": "Aguardando a prefeitura.",
+        "next_contact": {
+            "intent": "schedule",
+            "due_at": "2026-12-15T07:30:00-03:00",
+            "timezone": "America/Sao_Paulo",
+            "provenance": "owner_agreed",
+        },
+    }
+    assert result["registrado"] is True
+
+
+def test_real_client_accepts_a_lid_sender_without_inventing_a_phone(tmp_path):
+    world = _real_client_world(tmp_path)
+    world.charge_sent()
+    lid = "267383306489914@lid"
+    world.bridge.members = (lid, "111222333444555@lid")
+
+    run(world.gestor().registrar(message(sender=lid), resumo="Em andamento."))
+
+    context = world.facade.calls[0]["context"]
+    assert context["actor_jid"] == lid
+    assert context.get("phone_e164") is None
+
+
+def test_real_client_accepts_the_summary_flow(tmp_path):
+    world = _real_client_world(tmp_path)
+
+    result = run(world.gestor().consultar(message("resumo", quote=None)))
+
+    assert [call["operation"] for call in world.facade.calls] == ["ingestEnvelope", "queryFollowups", "recordReply"]
+    assert result["resumo"]
+
+
+def test_real_client_accepts_the_charge_cycle_and_its_receipt(tmp_path):
+    from tests.gateway.test_licencas_inbound import ok
+
+    world = _real_client_world(tmp_path)
+    send_before = (OPEN + timedelta(seconds=5)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    lease_until = (OPEN + timedelta(seconds=60)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    text = f"Cobrança do alvará X.\nCódigo: {TOKEN}"
+    world.facade.on(
+        "claimDue",
+        ok({"claims": [{
+            "job_id": JOB, "attempt_id": ATTEMPT, "fence": 1, "lease_until": lease_until,
+            "followup_id": FOLLOWUP, "revision": 1, "epoch": 5, "owner_jid": None,
+        }]}),
+        ok({"claims": []}),
+    )
+    world.facade.on(
+        "prepareIntent",
+        ok({
+            "attempt_id": ATTEMPT, "fence": 1, "lease_until": lease_until, "send_before": send_before,
+            "intent_hash": "c3" * 32, "group_jid": GROUP, "mention_jid": None, "text": text,
+            "correlation_token": TOKEN,
+        }),
+    )
+    world.facade.on(
+        "confirmReceipt",
+        lambda body: ok({
+            "outcome": "confirmed", "state": "confirmed", "event_id": EVENT,
+            "message_ids": body["payload"]["receipt"]["message_ids"],
+        }),
+    )
+
+    result = run(world.gestor().cobrar())
+
+    operations = [call["operation"] for call in world.facade.calls]
+    assert operations == ["claimDue", "prepareIntent", "confirmReceipt", "claimDue"]
+    assert world.sent == [(GROUP, text)]
+    confirm = world.facade.calls[2]["payload"]
+    assert confirm["job_id"] == JOB and confirm["attempt_id"] == ATTEMPT and confirm["fence"] == 1
+    receipt = confirm["receipt"]
+    assert sorted(receipt) == ["accepted_at", "account_binding_hash", "group_jid", "intent_hash", "message_ids", "state"]
+    assert receipt["state"] == "confirmed" and receipt["message_ids"] == [CHARGE_ID]
+    assert receipt["group_jid"] == GROUP and receipt["intent_hash"] == "c3" * 32
+    assert result == {"enviadas": 1, "incertas": 0, "estado": "sem_cobranca"}

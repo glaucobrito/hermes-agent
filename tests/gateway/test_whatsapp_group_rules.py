@@ -159,3 +159,46 @@ def test_group_list_wildcard_opens_nothing_on_whatsapp(monkeypatch):
     )
 
     assert runner._is_user_authorized(_source("group", GROUP, COLLEAGUE)) is False
+
+
+# --- group messages are remembered for the group tools -------------------------------
+
+
+@pytest.mark.asyncio
+async def test_group_event_carries_its_message_id_and_is_remembered():
+    import gateway.licencas_gestor as lg
+
+    lg._recent.clear()
+    adapter = _adapter({})
+
+    event = await adapter._build_message_event(_group_message(GROUP))
+
+    assert event.source.message_id == "3EB0A1B2C3D4E5F60718"
+    remembered = lg.recent_message(GROUP, "3EB0A1B2C3D4E5F60718")
+    assert remembered is not None and remembered.text == "o alvará da filial 3 saiu"
+
+
+@pytest.mark.asyncio
+async def test_dm_event_is_left_as_it_was():
+    import gateway.licencas_gestor as lg
+
+    lg._recent.clear()
+
+    event = await _adapter({})._build_message_event(_dm_message())
+
+    assert event.source.message_id is None
+    assert len(lg._recent) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_failure_to_remember_never_drops_the_message(monkeypatch):
+    import gateway.licencas_gestor as lg
+
+    def boom(_data):
+        raise RuntimeError("x")
+
+    monkeypatch.setattr(lg, "remember_group_message", boom)
+
+    event = await _adapter({})._build_message_event(_group_message(GROUP))
+
+    assert event is not None and event.text == "o alvará da filial 3 saiu"
