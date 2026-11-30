@@ -233,14 +233,17 @@ async def test_silent_reply_is_not_sent_to_a_chat_with_rules(reply):
 
 @pytest.mark.asyncio
 async def test_ordinary_replies_and_chats_without_rules_are_sent_as_before():
-    adapter = _sending_adapter({"channel_prompts": {GROUP: "Só Licenças."}})
+    owner_dm = "5511999990000@s.whatsapp.net"
+    adapter = _sending_adapter({"channel_prompts": {GROUP: "Só Licenças.", owner_dm: "Regras do privado."}})
 
     assert (await adapter.send(GROUP, "Registrado. Próxima cobrança em 15/12/2026.")).success is True
     assert (await adapter.send(GROUP, "Sobre [SILENT]: não é um comando.")).success is True
     assert (await adapter.send(OTHER_GROUP, "[SILENT]")).success is True
-    assert (await adapter.send("5511999990000@s.whatsapp.net", "[SILENT]")).success is True
+    assert (await adapter.send("5511888880000@s.whatsapp.net", "[SILENT]")).success is True
+    # A DM never goes quiet, even when it has rules of its own.
+    assert (await adapter.send(owner_dm, "[SILENT]")).success is True
 
-    assert adapter._http_session.post.call_count == 4
+    assert adapter._http_session.post.call_count == 5
 
 
 @pytest.mark.asyncio

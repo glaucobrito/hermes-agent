@@ -530,3 +530,88 @@ def test_proxy_mode_does_not_take_a_scoped_group(gateway_home, monkeypatch):
     )
     assert proxied == [DM]
     assert len(_CapturingAgent.inits) == built_before
+
+
+# --- a queued follow-up turn answers the queued message --------------------------------
+
+
+class _SessionSpyAgent:
+    """Records which message the session points at every time the agent runs."""
+
+    seen: list = []
+
+    def __init__(self, *args, **kwargs):
+        self.tools = []
+
+    def run_conversation(self, user_message, conversation_history=None, task_id=None):
+        from gateway.session_context import get_session_env
+
+        type(self).seen.append((user_message, get_session_env("HERMES_SESSION_MESSAGE_ID")))
+        return {"final_response": "ok", "messages": [], "api_calls": 1}
+
+
+def test_queued_follow_up_turn_points_the_session_at_the_queued_message(gateway_home, monkeypatch):
+    from gateway.platforms.base import MessageEvent
+    from gateway.session_context import clear_session_vars, set_session_vars
+
+    fake_run_agent = types.ModuleType("run_agent")
+    fake_run_agent.AIAgent = _SessionSpyAgent
+    monkeypatch.setitem(sys.modules, "run_agent", fake_run_agent)
+    _SessionSpyAgent.seen = []
+
+    session_key = f"agent:main:whatsapp:group:{GROUP}:5511999990000"
+
+    def source(message_id):
+        return SessionSource(
+            platform=Platform.WHATSAPP, chat_id=GROUP, chat_name="chat", chat_type="group", user_id=DM,
+            message_id=message_id,
+        )
+
+    queued = MessageEvent(text="segunda resposta", source=source("3EB0SECOND0000000002"), message_id="3EB0SECOND0000000002")
+    class QueueAdapter:
+        """Only what the queued-follow-up path touches; no streaming, no edits."""
+
+        MAX_MESSAGE_LENGTH = 4096
+        send = AsyncMock()
+        send_typing = AsyncMock()
+        edit_message = AsyncMock()
+
+        def __init__(self):
+            self._active_sessions = {}
+            self._pending_messages = {session_key: queued}
+
+        def get_pending_message(self, key):
+            return self._pending_messages.pop(key, None)
+
+        def has_pending_interrupt(self, key):
+            return False
+
+    adapter = QueueAdapter()
+    runner = _runner()
+    runner.adapters = {Platform.WHATSAPP: adapter}
+    runner._draining = False
+    runner.session_store = None
+
+    async def plain_text(event, source, history):
+        return event.text
+
+    runner._prepare_inbound_message_text = plain_text
+
+    async def turn():
+        tokens = set_session_vars(
+            platform="whatsapp", chat_id=GROUP, session_key=session_key, message_id="3EB0FIRST00000000001"
+        )
+        try:
+            return await runner._run_agent(
+                message="primeira resposta", context_prompt="", history=[], source=source("3EB0FIRST00000000001"),
+                session_id="s-queued", session_key=session_key,
+            )
+        finally:
+            clear_session_vars(tokens)
+
+    asyncio.run(turn())
+
+    assert _SessionSpyAgent.seen == [
+        ("primeira resposta", "3EB0FIRST00000000001"),
+        ("segunda resposta", "3EB0SECOND0000000002"),
+    ]

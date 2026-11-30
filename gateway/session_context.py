@@ -114,6 +114,15 @@ def set_session_vars(
     return tokens
 
 
+def set_session_message_id(message_id: str) -> None:
+    """Point the session at the message a follow-up turn is answering.
+
+    A queued follow-up runs inside the handler of the first message; tools that
+    act on "the message being answered" must see the queued one.
+    """
+    _SESSION_MESSAGE_ID.set(message_id or "")
+
+
 def clear_session_vars(tokens: list) -> None:
     """Mark session context variables as explicitly cleared.
 

@@ -17568,6 +17568,11 @@ class GatewayRunner:
                         return result
                     next_message_id = self._reply_anchor_for_event(pending_event)
                     next_channel_prompt = getattr(pending_event, "channel_prompt", None)
+                    # The follow-up turn answers the queued message: tools that read
+                    # "the current message" from the session must not see the first one.
+                    from gateway.session_context import set_session_message_id
+                    _next_source_message = getattr(next_source, "message_id", None)
+                    set_session_message_id(str(_next_source_message) if _next_source_message else "")
 
                 # Restart typing indicator so the user sees activity while
                 # the follow-up turn runs.  The outer _process_message_background
