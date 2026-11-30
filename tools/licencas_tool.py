@@ -105,9 +105,11 @@ REGISTRAR_SCHEMA = {
         "Registra no Portal a resposta que um participante acabou de dar a uma cobrança de "
         "Alvará/Licença. Use UMA vez por cobrança, quando já souber a situação e em quantos dias "
         "voltar a cobrar: depois do primeiro registro a cobrança não aceita outro. Quem respondeu "
-        "(vira o responsável) e a mensagem são os da mensagem atual do grupo. A cobrança é "
-        "identificada pela mensagem citada; sem citação, pelo código ou pela única cobrança em "
-        "aberto. Não altera validade nem conclui documento: isso é feito no Portal."
+        "(vira o responsável) e a mensagem são os da mensagem atual do grupo. A cobrança é a que "
+        "a pessoa citou, a do código que ela colou, ou a que ela vinha respondendo nesta conversa. "
+        "Se nada disso existir a ferramenta recusa: aí veja licencas_cobrancas_abertas e informe o "
+        "código da cobrança que corresponde ao que a pessoa disse. Não altera validade nem conclui "
+        "documento: isso é feito no Portal."
     ),
     "parameters": {
         "type": "object",
@@ -133,7 +135,7 @@ REGISTRAR_SCHEMA = {
             },
             "codigo": {
                 "type": "string",
-                "description": "Código da cobrança (40 caracteres), só quando houver mais de uma em aberto e a pessoa não citou a mensagem.",
+                "description": "Código da cobrança (40 caracteres, de licencas_cobrancas_abertas). Só quando a pessoa não citou nenhuma cobrança nem vinha respondendo a uma; nunca para contrariar a citação.",
             },
         },
         "required": ["resumo"],

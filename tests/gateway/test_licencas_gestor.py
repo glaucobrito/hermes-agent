@@ -781,6 +781,21 @@ def test_an_older_open_charge_is_not_revived_after_the_subject_changed(world):
     assert world.portal.calls == []
 
 
+def test_charge_timing_uses_when_the_person_wrote_not_when_the_bridge_delivered(world):
+    """The message sat in the bridge queue; meanwhile a charge went out. It still cannot answer it."""
+    world.charge_sent()
+    wrote_at = OPEN - timedelta(minutes=10)
+    queued = lg.GroupMessage(
+        chat_id=GROUP, message_id="3EB0REPLY00000000007", sender_jid=ANA, sender_name="Ana", text="10 dias",
+        sent_at=wrote_at, received_at=OPEN, quote_id=None, quote_actor=None,
+    )
+
+    with pytest.raises(lg.GestorError) as error:
+        run(world.gestor().registrar(queued, resumo="Ok.", retorno_em_dias=10, codigo=TOKEN))
+
+    assert error.value.code == "codigo_conflitante"
+
+
 def test_a_charge_sent_after_the_message_cannot_be_what_it_answers(world):
     """The timer sends a new charge while an earlier plain message is still being handled."""
     world.charge_sent()
@@ -1357,6 +1372,28 @@ def test_settling_the_same_receipt_twice_records_one_charge(world):
     assert journal["pending"] == []
     assert len(journal["charges"]) == 1
     assert len(world.gestor().cobrancas_abertas()) == 1
+
+
+def test_no_charge_goes_out_while_the_journal_cannot_keep_its_receipt(world):
+    """A message whose receipt cannot be saved could never be reconciled if the Portal is slow."""
+    world.claim()
+    world.journal._dir.mkdir(parents=True, exist_ok=True)
+    (world.journal._dir / "cobrancas.json").write_text("{quebrado", encoding="utf-8")
+
+    assert run(world.gestor().cobrar()) == {"enviadas": 0, "incertas": 0, "estado": "diario_indisponivel"}
+    assert world.portal.calls == [] and world.sent == []
+
+
+def test_no_charge_goes_out_while_the_journal_cannot_be_written(world, monkeypatch):
+    world.claim()
+
+    def refuse(_data):
+        raise OSError("read-only")
+
+    monkeypatch.setattr(world.journal, "_write", refuse)
+
+    assert run(world.gestor().cobrar())["estado"] == "diario_indisponivel"
+    assert world.portal.calls == [] and world.sent == []
 
 
 def test_unreadable_journal_is_an_error_not_an_empty_list(world):

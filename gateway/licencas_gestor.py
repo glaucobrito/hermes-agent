@@ -322,6 +322,14 @@ class Journal:
         with self._locked():
             return self._read()
 
+    def usable(self) -> bool:
+        """Dá para ler e regravar agora? Sem isso um recibo não teria onde esperar o Portal."""
+        try:
+            self._change(lambda data: None)
+        except (GestorError, OSError):
+            return False
+        return True
+
     def add_pending(self, entry: dict[str, Any]) -> None:
         self._change(lambda data: data["pending"].append(entry))
 
@@ -649,7 +657,9 @@ class Gestor:
                     "A mensagem ou a conversa desta pessoa aponta para outra cobrança. Não informe código "
                     "nesse caso.",
                 )
-            if sent_at.get(codigo, "") > _micros(message.received_at):
+            # Quando a pessoa escreveu (carimbo do WhatsApp, em segundos), não quando a bridge entregou.
+            wrote_at = min(message.received_at, message.sent_at + timedelta(seconds=5))
+            if sent_at.get(codigo, "") > _micros(wrote_at):
                 raise GestorError(
                     "codigo_conflitante",
                     "Essa cobrança foi enviada depois da mensagem da pessoa: ela não pode ser a resposta.",
@@ -883,6 +893,9 @@ class Gestor:
     async def cobrar(self) -> dict[str, object]:
         """Envia as cobranças liberadas pelo Portal. Nunca reenvia: envio incerto fica incerto."""
         outcome: dict[str, object] = {"enviadas": 0, "incertas": 0}
+        if not self._journal.usable():
+            _note("cobrar_blocked", reason="diario_indisponivel")
+            return {**outcome, "estado": "diario_indisponivel"}
         async with self._open() as (portal, bridge):
             await self._reconcile(portal, outcome)
             if not msg.delivery_window_open(self._now()):
