@@ -348,13 +348,18 @@ def default_journal_dir(config: cc.ConnectorConfig) -> Path:
 
 
 async def bridge_health(bridge_url: str) -> Mapping[str, object] | None:
+    """``/health`` da bridge mais ``/inbound-policy`` (modo e grupos admitidos), quando a rota existe."""
     try:
         async with httpx.AsyncClient(trust_env=False, timeout=HEALTH_TIMEOUT_S) as http:
             reply = await http.get(f"{bridge_url}/health")
-        data = reply.json() if reply.status_code == 200 else None
+            data = reply.json() if reply.status_code == 200 else None
+            if not isinstance(data, Mapping):
+                return None
+            policy_reply = await http.get(f"{bridge_url}/inbound-policy")
+            policy = policy_reply.json() if policy_reply.status_code == 200 else None
     except (httpx.HTTPError, ValueError):
         return None
-    return data if isinstance(data, Mapping) else None
+    return {**data, **policy} if isinstance(policy, Mapping) else data
 
 
 async def bridge_send(bridge_url: str, chat_id: str, text: str) -> tuple[str, ...] | None:
@@ -521,22 +526,36 @@ class Gestor:
         now = self._now()
 
         def subject(candidate: GroupMessage) -> lc.ReplyCorrelation | None:
+            """Para onde a mensagem aponta sozinha; ``None`` = continuação da conversa."""
+            current = candidate is message
             quote = candidate.quote_id
-            charge = by_message.get(quote) if quote is not None else None
-            if charge is not None:
-                own_quote = quote if candidate is message else None
-                return lc.ReplyCorrelation(quote_message_id=own_quote, token=charge.get("token"))
             codes = rp.extract_codes(candidate.text)
-            if len(codes) == 1:
-                return lc.ReplyCorrelation(quote_message_id=None, token=codes[0])
-            if quote is None or is_bot_message(candidate.chat_id, quote):
+            code = codes[0] if len(codes) == 1 else None
+            charge = by_message.get(quote) if quote is not None else None
+            conflicting = len(codes) > 1 or (charge is not None and code not in (None, charge.get("token")))
+            if conflicting:
+                if current:
+                    raise GestorError(
+                        "mensagem_ambigua",
+                        "A mensagem aponta para mais de uma cobrança (citação e códigos diferentes). Peça uma "
+                        "resposta por cobrança.",
+                    )
                 return None
-            return lc.ReplyCorrelation(quote_message_id=quote, token=None)
+            if charge is not None:
+                return lc.ReplyCorrelation(quote_message_id=quote if current else None, token=charge.get("token"))
+            if quote is not None and not is_bot_message(candidate.chat_id, quote):
+                # Citação explícita que o diário não conhece: vai ao Portal como veio, com o código
+                # do texto se houver. Nunca é trocada por outra cobrança.
+                return lc.ReplyCorrelation(quote_message_id=quote, token=code)
+            return lc.ReplyCorrelation(quote_message_id=None, token=code) if code is not None else None
 
         def same(a: lc.ReplyCorrelation, b: lc.ReplyCorrelation) -> bool:
             if a.token is not None and b.token is not None:
                 return a.token == b.token
             return a.token is None and b.token is None and a.quote_message_id == b.quote_message_id
+
+        def unanswered(found: lc.ReplyCorrelation) -> bool:
+            return found.token is None or found.token not in answered
 
         others = other_messages_from(message)
         found = subject(message)
@@ -546,9 +565,9 @@ class Gestor:
                 if earlier.received_at > message.received_at or age > CONVERSATION_MAX_AGE:
                     continue
                 anchor = subject(earlier)
-                if anchor is None or anchor.token in answered:
+                if anchor is None or not unanswered(anchor):
                     continue
-                if anchor.token is None and age > UNKNOWN_QUOTE_MAX_AGE:
+                if anchor.quote_message_id is not None and age > UNKNOWN_QUOTE_MAX_AGE:
                     continue
                 found = anchor
                 break
@@ -581,7 +600,7 @@ class Gestor:
             if not message.received_at < other.received_at <= message.received_at + BURST_WINDOW:
                 continue
             theirs = subject(other)
-            if theirs is None or same(theirs, found) or theirs.token in answered:
+            if theirs is None or same(theirs, found) or not unanswered(theirs):
                 continue
             raise GestorError(
                 "respostas_em_sequencia",
@@ -679,6 +698,10 @@ class Gestor:
 
                 receipt = await self._repeat(apply)
             except lc.LicencasRejectedError as error:
+                if error.status == 409 and error.code in li._STALE and correlation.token is not None:
+                    # Respondida ou alterada por fora: deixa de atrair respostas por aqui.
+                    with contextlib.suppress(GestorError, OSError):
+                        self._journal.mark_answered(correlation.token, "portal_stale")
                 raise await self._refused(portal, bridge, message, error) from None
             except lc.LicencasOutcomeUnknownError as error:
                 # O pedido pode ter chegado e sido gravado: dizer "nada foi gravado" seria palpite.

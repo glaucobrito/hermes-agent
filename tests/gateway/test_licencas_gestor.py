@@ -502,6 +502,105 @@ def test_an_old_unrelated_quote_does_not_hijack_a_later_plain_answer(world):
     assert world.portal.calls[1][2].correlation == lc.ReplyCorrelation(quote_message_id=None, token=TOKEN)
 
 
+def test_explicit_quote_goes_to_the_portal_together_with_the_code_in_the_text(world):
+    """Like the connector: the transport quote is never dropped in favour of a pasted code."""
+    world.charge_sent(OTHER_TOKEN, "3EB0CHARGE0000000002")
+    old_charge = "3EB0OLDCONNECTOR0001"
+
+    run(world.gestor().registrar(message(f"segue: {OTHER_TOKEN}", quote=old_charge), resumo="Em andamento."))
+
+    assert world.portal.calls[1][2].correlation == lc.ReplyCorrelation(quote_message_id=old_charge, token=OTHER_TOKEN)
+
+
+def test_quote_of_one_charge_with_the_code_of_another_is_refused(world):
+    world.charge_sent()
+    world.charge_sent(OTHER_TOKEN, "3EB0CHARGE0000000002")
+
+    with pytest.raises(lg.GestorError) as error:
+        run(world.gestor().registrar(message(f"código {OTHER_TOKEN}", quote=CHARGE_ID), resumo="Em andamento."))
+
+    assert error.value.code == "mensagem_ambigua"
+    assert world.portal.calls == []
+
+
+def test_several_codes_in_one_message_are_refused(world):
+    world.charge_sent()
+    world.charge_sent(OTHER_TOKEN, "3EB0CHARGE0000000002")
+
+    with pytest.raises(lg.GestorError) as error:
+        run(world.gestor().registrar(message(f"{TOKEN} e {OTHER_TOKEN}", quote=None), resumo="Em andamento."))
+
+    assert error.value.code == "mensagem_ambigua"
+    assert world.portal.calls == []
+
+
+def test_code_in_a_reply_to_the_bots_question_is_used(world):
+    world.charge_sent()
+    world.charge_sent(OTHER_TOKEN, "3EB0CHARGE0000000002")
+    lg.remember_bot_message(GROUP, BOT_QUESTION)
+
+    run(world.gestor().registrar(message(f"é a {OTHER_TOKEN}, 15 dias", quote=BOT_QUESTION), resumo="Ok."))
+
+    assert world.portal.calls[1][2].correlation == lc.ReplyCorrelation(quote_message_id=None, token=OTHER_TOKEN)
+
+
+def test_charge_the_portal_calls_stale_leaves_the_open_list(world):
+    """Answered or changed outside this process: it must stop attracting replies here."""
+    world.charge_sent()
+    world.charge_sent(OTHER_TOKEN, "3EB0CHARGE0000000002")
+    world.portal.fail["record"] = [rejected(409, "correlation_stale")]
+
+    with pytest.raises(lg.GestorError):
+        run(world.gestor().registrar(message(quote=CHARGE_ID), resumo="Em andamento."))
+
+    assert [c["codigo"] for c in world.gestor().cobrancas_abertas()] == [OTHER_TOKEN]
+
+
+def test_bridge_readiness_is_read_without_touching_the_health_contract(monkeypatch):
+    """The durable connector validates the exact shape of /health; the new facts live elsewhere."""
+    import httpx
+
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "connected", "queueLength": 0, "uptime": 1.0,
+                                             "durable": {"enabled": False}})
+        if request.url.path == "/inbound-policy":
+            return httpx.Response(200, json={"mode": "bot", "allowedGroupChats": [GROUP]})
+        return httpx.Response(404)
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        lg.httpx, "AsyncClient", lambda **kwargs: real_client(transport=httpx.MockTransport(handler), **kwargs)
+    )
+
+    health = run(lg.bridge_health("http://127.0.0.1:3000"))
+
+    assert seen == ["/health", "/inbound-policy"]
+    assert health == {"status": "connected", "queueLength": 0, "uptime": 1.0, "durable": {"enabled": False},
+                      "mode": "bot", "allowedGroupChats": [GROUP]}
+
+
+def test_bridge_without_the_policy_route_reports_no_mode(monkeypatch):
+    import httpx
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "connected", "durable": {"enabled": False}})
+        return httpx.Response(404)
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        lg.httpx, "AsyncClient", lambda **kwargs: real_client(transport=httpx.MockTransport(handler), **kwargs)
+    )
+
+    health = run(lg.bridge_health("http://127.0.0.1:3000"))
+
+    assert health == {"status": "connected", "durable": {"enabled": False}}
+
+
 def test_code_from_the_model_cannot_override_what_the_message_points_to(world):
     """Ana quoted charge A; a code for charge B must not move her answer to B."""
     world.charge_sent()
@@ -747,7 +846,8 @@ def test_portal_refusal_is_reported_and_the_capture_is_closed(world, refusal, co
     assert error.value.code == code
     closing = [c[2] for c in world.portal.calls[2:] if c[0] == "record"]
     assert closing == ([lc.NeedsClarification(closes_as)] if closes_as else [])
-    assert world.journal.snapshot()["charges"][0]["answered_at"] is None
+    retired = "portal_stale" if code == "cobranca_ja_respondida" else None
+    assert world.journal.snapshot()["charges"][0]["answered_at"] == retired
 
 
 def test_write_whose_answer_never_arrived_is_reported_as_uncertain(world):
