@@ -53,8 +53,11 @@ def gestor(monkeypatch):
 def session():
     tokens: list = []
 
-    def enter(platform="whatsapp", chat_id=GROUP, message_id=MESSAGE_ID):
-        tokens.extend(set_session_vars(platform=platform, chat_id=chat_id, message_id=message_id))
+    def enter(platform="whatsapp", chat_id=GROUP, message_id=MESSAGE_ID, session_key=None):
+        key = session_key if session_key is not None else f"agent:main:whatsapp:group:{chat_id}:267383306489914@lid"
+        tokens.extend(
+            set_session_vars(platform=platform, chat_id=chat_id, message_id=message_id, session_key=key)
+        )
 
     yield enter
     clear_session_vars(tokens)
@@ -101,6 +104,17 @@ def test_every_tool_refuses_outside_the_licencas_group(gestor, session, where):
     for handler in (lt._registrar, lt._consultar, lt._cobrancas_abertas):
         result = call(handler, {"resumo": "x"})
         assert result["ok"] is False and result["erro"] == "fora_do_grupo"
+    assert gestor.calls == []
+
+
+@pytest.mark.parametrize("shared_key", [f"agent:main:whatsapp:group:{GROUP}", "", f"agent:main:whatsapp:group:{GROUP}:"])
+def test_tools_refuse_a_session_shared_by_the_whole_group(gestor, session, shared_key):
+    """One session for everyone lets the gateway merge messages of different people into one turn,
+    keeping only the first sender. The tools then cannot tell who said what."""
+    session(session_key=shared_key)
+
+    for handler in (lt._registrar, lt._consultar, lt._cobrancas_abertas):
+        assert call(handler, {"resumo": "x"})["erro"] == "sessao_compartilhada"
     assert gestor.calls == []
 
 

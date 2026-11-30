@@ -29,6 +29,15 @@ def _gestor_for_this_chat() -> tuple[Any, Any]:
     chat_id = get_session_env("HERMES_SESSION_CHAT_ID")
     if platform != "whatsapp" or chat_id != gestor.group_jid:
         raise lg.GestorError("fora_do_grupo", _NOT_HERE)
+    # Uma sessão por participante (group_sessions_per_user, o padrão). Numa sessão única do grupo
+    # o gateway junta mensagens de pessoas diferentes num turno e guarda só o primeiro remetente.
+    own_session = f"agent:main:whatsapp:group:{chat_id}:"
+    session_key = get_session_env("HERMES_SESSION_KEY")
+    if not session_key.startswith(own_session) or session_key == own_session:
+        raise lg.GestorError(
+            "sessao_compartilhada",
+            "As ferramentas de Licenças exigem uma conversa por participante (group_sessions_per_user).",
+        )
     message = lg.recent_message(chat_id, get_session_env("HERMES_SESSION_MESSAGE_ID"))
     return gestor, message
 
