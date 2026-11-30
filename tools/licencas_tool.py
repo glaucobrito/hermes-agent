@@ -44,12 +44,28 @@ def _need_message(message: Any) -> Any:
     return message
 
 
-async def _registrar(args: dict, **_kw: Any) -> str:
+def _answer(operation: Any) -> str:
+    """Roda ``operation(gestor, mensagem)`` para a conversa desta sessão e devolve o JSON da ferramenta.
+
+    A sessão (plataforma, conversa, mensagem) é lida AQUI, na thread que chamou a ferramenta; só a
+    conversa com o Portal vai para o laço assíncrono.
+    """
     from gateway import licencas_gestor as lg
+    from model_tools import _run_async
 
     try:
         gestor, message = _gestor_for_this_chat()
-        result = await gestor.registrar(
+        result = operation(gestor, message)
+        if hasattr(result, "__await__"):
+            result = _run_async(result)
+    except lg.GestorError as error:
+        return _fail(error.code, error.detail)
+    return json.dumps({"ok": True, **result}, ensure_ascii=False)
+
+
+def _registrar(args: dict, **_kw: Any) -> str:
+    return _answer(
+        lambda gestor, message: gestor.registrar(
             _need_message(message),
             resumo=args.get("resumo"),
             retorno_em_dias=args.get("retorno_em_dias"),
@@ -57,31 +73,15 @@ async def _registrar(args: dict, **_kw: Any) -> str:
             situacao=args.get("situacao"),
             codigo=args.get("codigo"),
         )
-    except lg.GestorError as error:
-        return _fail(error.code, error.detail)
-    return json.dumps({"ok": True, **result}, ensure_ascii=False)
+    )
 
 
-async def _consultar(_args: dict, **_kw: Any) -> str:
-    from gateway import licencas_gestor as lg
-
-    try:
-        gestor, message = _gestor_for_this_chat()
-        result = await gestor.consultar(_need_message(message))
-    except lg.GestorError as error:
-        return _fail(error.code, error.detail)
-    return json.dumps({"ok": True, **result}, ensure_ascii=False)
+def _consultar(_args: dict, **_kw: Any) -> str:
+    return _answer(lambda gestor, message: gestor.consultar(_need_message(message)))
 
 
 def _cobrancas_abertas(_args: dict, **_kw: Any) -> str:
-    from gateway import licencas_gestor as lg
-
-    try:
-        gestor, _message = _gestor_for_this_chat()
-        charges = gestor.cobrancas_abertas()
-    except lg.GestorError as error:
-        return _fail(error.code, error.detail)
-    return json.dumps({"ok": True, "cobrancas": charges}, ensure_ascii=False)
+    return _answer(lambda gestor, _message: {"cobrancas": gestor.cobrancas_abertas()})
 
 
 def _available() -> bool:
@@ -156,7 +156,6 @@ registry.register(
     schema=REGISTRAR_SCHEMA,
     handler=_registrar,
     check_fn=_available,
-    is_async=True,
     emoji="📋",
 )
 registry.register(
@@ -165,7 +164,6 @@ registry.register(
     schema=CONSULTAR_SCHEMA,
     handler=_consultar,
     check_fn=_available,
-    is_async=True,
     emoji="📋",
 )
 registry.register(

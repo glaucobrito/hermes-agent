@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import pytest
 
@@ -62,10 +61,7 @@ def session():
 
 
 def call(handler, args=None):
-    result = handler(args or {})
-    if asyncio.iscoroutine(result):
-        result = asyncio.run(result)
-    return json.loads(result)
+    return json.loads(handler(args or {}))
 
 
 def test_registrar_passes_the_model_arguments_and_the_transport_message(gestor, session):
@@ -166,3 +162,21 @@ def test_registrar_schema_cannot_close_or_dismiss_a_document():
     assert lg.SITUACOES.keys().isdisjoint({"concluido", "sem_acao_necessaria"})
     assert set(lg.SITUACOES.values()).isdisjoint({lg.lc.OperationalStatus.COMPLETED, lg.lc.OperationalStatus.NO_ACTION_NEEDED})
     assert lt.REGISTRAR_SCHEMA["parameters"]["required"] == ["resumo"]
+
+
+def test_session_is_read_in_the_calling_thread_not_inside_the_async_part(gestor, session):
+    """The Portal call runs on another loop; the chat it belongs to is decided before that."""
+    import threading
+
+    session()
+    seen = {}
+
+    async def registrar(message, **kwargs):
+        seen["thread"] = threading.current_thread().name
+        seen["message"] = message.message_id
+        return {"registrado": True, "ja_estava_registrado": False, "proxima_cobranca": None}
+
+    gestor.registrar = registrar
+
+    assert call(lt._registrar, {"resumo": "Em andamento."})["ok"] is True
+    assert seen["message"] == MESSAGE_ID
