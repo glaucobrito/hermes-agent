@@ -418,6 +418,15 @@ TOOLSETS = {
         "includes": []
     },
     
+    # Explicit empty toolset. A scoped WhatsApp group with no valid entry in
+    # whatsapp.channel_toolsets gets ["hermes-group-none"]: a non-empty list
+    # that can never be mistaken for "no filter" (see gateway/channel_scope.py).
+    "hermes-group-none": {
+        "description": "No tools - WhatsApp group without a channel_toolsets entry",
+        "tools": [],
+        "includes": []
+    },
+
     "hermes-slack": {
         "description": "Slack bot toolset - full access for workspace use (terminal has safety checks)",
         "tools": _HERMES_CORE_TOOLS,
