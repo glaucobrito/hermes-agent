@@ -189,6 +189,7 @@ from gateway.platforms.base import (
     SUPPORTED_DOCUMENT_TYPES,
     cache_image_from_url,
     cache_audio_from_url,
+    resolve_channel_prompt,
 )
 
 
@@ -1297,6 +1298,10 @@ class WhatsAppAdapter(BasePlatformAdapter):
                 message_id=data.get("messageId"),
                 media_urls=cached_urls,
                 media_types=media_types,
+                # Per-chat rules (whatsapp.channel_prompts), same lookup Telegram uses.
+                channel_prompt=resolve_channel_prompt(
+                    self.config.extra, str(data.get("chatId") or "")
+                ),
             )
         except Exception as e:
             print(f"[{self.name}] Error building event: {e}")
