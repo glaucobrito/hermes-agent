@@ -320,6 +320,27 @@ def test_summary_without_date_keeps_the_agenda_untouched(world):
     assert result["proxima_cobranca"] is None
 
 
+def test_return_date_is_scheduled_at_window_opening_of_that_day(world):
+    world.charge_sent()
+
+    result = run(world.gestor().registrar(message(), resumo="Protocolo sai dia 15.", data_retorno="2026-12-15"))
+
+    assert world.portal.calls[1][2].patch.next_contact == lc.NextContactSchedule(
+        due_at="2026-12-15T07:30:00-03:00", timezone="America/Sao_Paulo"
+    )
+    assert result["proxima_cobranca"] == "15/12/2026"
+
+
+def test_tomorrow_is_counted_in_brasilia_not_utc(tmp_path):
+    # 01/12 01:30 UTC ainda é 30/11 22:30 em Brasília: "amanhã" é 01/12.
+    world = World(tmp_path, now=datetime(2026, 12, 1, 1, 30, tzinfo=UTC))
+    world.charge_sent()
+
+    run(world.gestor().registrar(message(), resumo="Amanhã.", retorno_em_dias=1))
+
+    assert world.portal.calls[1][2].patch.next_contact.due_at == "2026-12-01T07:30:00-03:00"
+
+
 def test_unquoted_reply_uses_the_only_open_charge(world):
     world.charge_sent()
 
@@ -382,6 +403,12 @@ def test_answered_and_old_charges_are_not_open(world):
         ({"resumo": "Ok.", "retorno_em_dias": 366}, "retorno_invalido"),
         ({"resumo": "Ok.", "retorno_em_dias": "15"}, "retorno_invalido"),
         ({"resumo": "Ok.", "retorno_em_dias": True}, "retorno_invalido"),
+        ({"resumo": "Ok.", "data_retorno": "2026-11-30"}, "retorno_invalido"),
+        ({"resumo": "Ok.", "data_retorno": "2026-11-29"}, "retorno_invalido"),
+        ({"resumo": "Ok.", "data_retorno": "2027-12-01"}, "retorno_invalido"),
+        ({"resumo": "Ok.", "data_retorno": "15/12/2026"}, "retorno_invalido"),
+        ({"resumo": "Ok.", "data_retorno": 20261215}, "retorno_invalido"),
+        ({"resumo": "Ok.", "data_retorno": "2026-12-15", "retorno_em_dias": 15}, "retorno_invalido"),
         ({"resumo": "Ok.", "situacao": "concluido"}, "situacao_invalida"),
         ({"resumo": "Ok.", "situacao": "completed"}, "situacao_invalida"),
         ({"resumo": "Ok.", "situacao": "no_action_needed"}, "situacao_invalida"),

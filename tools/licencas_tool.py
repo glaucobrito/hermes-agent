@@ -53,6 +53,7 @@ async def _registrar(args: dict, **_kw: Any) -> str:
             _need_message(message),
             resumo=args.get("resumo"),
             retorno_em_dias=args.get("retorno_em_dias"),
+            data_retorno=args.get("data_retorno"),
             situacao=args.get("situacao"),
             codigo=args.get("codigo"),
         )
@@ -110,7 +111,11 @@ REGISTRAR_SCHEMA = {
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 365,
-                "description": "Em quantos dias voltar a cobrar. Só o número que a pessoa informou ou confirmou.",
+                "description": "Em quantos dias voltar a cobrar, quando a pessoa respondeu em dias.",
+            },
+            "data_retorno": {
+                "type": "string",
+                "description": "Data em que voltar a cobrar (AAAA-MM-DD), quando a pessoa respondeu com uma data. Use este ou retorno_em_dias, nunca os dois.",
             },
             "situacao": {
                 "type": "string",

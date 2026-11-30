@@ -32,7 +32,7 @@ import threading
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final, TypeVar
 from zoneinfo import ZoneInfo
@@ -462,14 +462,28 @@ class Gestor:
         oldest = _micros(self._now() - OPEN_CHARGE_MAX_AGE)
         return [c for c in charges if not c.get("answered_at") and str(c.get("sent_at", "")) >= oldest]
 
-    def _due_at(self, retorno_em_dias: int | None) -> str | None:
-        if retorno_em_dias is None:
+    def _due_at(self, retorno_em_dias: object, data_retorno: object) -> str | None:
+        """Instante da próxima cobrança: o dia pedido, na abertura da janela em Brasília."""
+        if retorno_em_dias is None and data_retorno is None:
             return None
-        if isinstance(retorno_em_dias, bool) or not isinstance(retorno_em_dias, int):
-            raise GestorError("retorno_invalido", "retorno_em_dias deve ser um número inteiro de dias.")
-        if not 1 <= retorno_em_dias <= MAX_RETORNO_DIAS:
-            raise GestorError("retorno_invalido", f"retorno_em_dias deve ficar entre 1 e {MAX_RETORNO_DIAS}.")
-        day = self._now().astimezone(_ZONE).date() + timedelta(days=retorno_em_dias)
+        today = self._now().astimezone(_ZONE).date()
+        if retorno_em_dias is not None and data_retorno is not None:
+            raise GestorError("retorno_invalido", "Informe retorno_em_dias ou data_retorno, não os dois.")
+        if retorno_em_dias is not None:
+            if isinstance(retorno_em_dias, bool) or not isinstance(retorno_em_dias, int):
+                raise GestorError("retorno_invalido", "retorno_em_dias deve ser um número inteiro de dias.")
+            days = retorno_em_dias
+        else:
+            try:
+                days = (date.fromisoformat(data_retorno) - today).days  # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                raise GestorError("retorno_invalido", "data_retorno deve ser uma data AAAA-MM-DD.") from None
+        if not 1 <= days <= MAX_RETORNO_DIAS:
+            raise GestorError(
+                "retorno_invalido",
+                f"A data de retorno deve ficar entre amanhã e {MAX_RETORNO_DIAS} dias (hoje é {today.isoformat()}).",
+            )
+        day = today + timedelta(days=days)
         hour, minute = rp.DEFAULT_CONTACT_TIME
         return datetime(day.year, day.month, day.day, hour, minute, tzinfo=_ZONE).isoformat()
 
@@ -478,7 +492,8 @@ class Gestor:
         message: GroupMessage,
         *,
         resumo: object,
-        retorno_em_dias: int | None = None,
+        retorno_em_dias: object = None,
+        data_retorno: object = None,
         situacao: str | None = None,
         codigo: str | None = None,
     ) -> dict[str, object]:
@@ -490,7 +505,7 @@ class Gestor:
             raise GestorError("resumo_invalido", f"O resumo passa de {rp.MAX_SUMMARY_CHARS} caracteres.")
         if situacao is not None and situacao not in SITUACOES:
             raise GestorError("situacao_invalida", "Situação fora da lista: " + ", ".join(SITUACOES) + ".")
-        due_at = self._due_at(retorno_em_dias)
+        due_at = self._due_at(retorno_em_dias, data_retorno)
         quote, token = self._charge_for(message, codigo)
         disposition = lc.ApplyReply(
             correlation=lc.ReplyCorrelation(quote_message_id=quote, token=token),

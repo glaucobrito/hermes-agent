@@ -889,6 +889,12 @@ class WhatsAppAdapter(BasePlatformAdapter):
 
         if not content or not content.strip():
             return SendResult(success=True, message_id=None)
+        # A chat with its own rules (channel_prompts) may tell the model to
+        # answer [SILENT] when a message is not for it: nothing is sent.
+        if content.strip().upper().startswith("[SILENT]") and resolve_channel_prompt(
+            self.config.extra, str(chat_id)
+        ):
+            return SendResult(success=True, message_id=None)
 
         try:
             import aiohttp

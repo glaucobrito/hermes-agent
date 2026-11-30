@@ -76,7 +76,10 @@ def test_registrar_passes_the_model_arguments_and_the_transport_message(gestor, 
     name, message, kwargs = gestor.calls[0]
     assert name == "registrar"
     assert message.message_id == MESSAGE_ID and message.text == "15 dias"
-    assert kwargs == {"resumo": "Retornar em 15 dias.", "retorno_em_dias": 15, "situacao": "em_andamento", "codigo": None}
+    assert kwargs == {
+        "resumo": "Retornar em 15 dias.", "retorno_em_dias": 15, "data_retorno": None,
+        "situacao": "em_andamento", "codigo": None,
+    }
     assert result == {"ok": True, "registrado": True, "ja_estava_registrado": False, "proxima_cobranca": "15/12/2026"}
 
 

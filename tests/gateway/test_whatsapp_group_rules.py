@@ -202,3 +202,42 @@ async def test_a_failure_to_remember_never_drops_the_message(monkeypatch):
     event = await _adapter({})._build_message_event(_group_message(GROUP))
 
     assert event is not None and event.text == "o alvará da filial 3 saiu"
+
+
+# --- a chat with rules may stay quiet -------------------------------------------------
+
+
+def _sending_adapter(extra):
+    from unittest.mock import MagicMock
+
+    from tests.gateway.test_whatsapp_formatting import _AsyncCM, _make_adapter
+
+    adapter = _make_adapter()
+    adapter.config.extra = dict(extra)
+    response = MagicMock(status=200)
+    response.json = AsyncMock(return_value={"messageId": "3EB0OUT0000000000001"})
+    adapter._http_session.post = MagicMock(return_value=_AsyncCM(response))
+    return adapter
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", ["[SILENT]", " [silent]\n", "[SILENT]\n\n— modelo · 1.2s", "[SILENT] nada a dizer"])
+async def test_silent_reply_is_not_sent_to_a_chat_with_rules(reply):
+    adapter = _sending_adapter({"channel_prompts": {GROUP: "Só Licenças."}})
+
+    result = await adapter.send(GROUP, reply)
+
+    assert result.success is True and result.message_id is None
+    assert adapter._http_session.post.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_ordinary_replies_and_chats_without_rules_are_sent_as_before():
+    adapter = _sending_adapter({"channel_prompts": {GROUP: "Só Licenças."}})
+
+    assert (await adapter.send(GROUP, "Registrado. Próxima cobrança em 15/12/2026.")).success is True
+    assert (await adapter.send(GROUP, "Sobre [SILENT]: não é um comando.")).success is True
+    assert (await adapter.send(OTHER_GROUP, "[SILENT]")).success is True
+    assert (await adapter.send("5511999990000@s.whatsapp.net", "[SILENT]")).success is True
+
+    assert adapter._http_session.post.call_count == 4
