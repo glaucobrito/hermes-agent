@@ -729,12 +729,10 @@ def test_a_later_message_that_is_itself_ambiguous_blocks_the_burst(world):
     assert world.portal.calls == []
 
 
-def test_burst_about_the_same_charge_or_an_answered_one_is_fine(world):
+def test_burst_about_the_same_charge_is_fine(world):
     world.charge_sent()
     world.charge_sent(OTHER_TOKEN, "3EB0CHARGE0000000002")
-    world.journal.mark_answered(OTHER_TOKEN, "2026-11-30T12:00:00.000000Z")
     current = _seen("estou vendo", quote=CHARGE_ID, message_id="3EB0REPLY00000000001", minutes_ago=2)
-    _seen("já respondi a outra", quote="3EB0CHARGE0000000002", message_id="3EB0REPLY00000000002", minutes_ago=1)
     _seen("e cobra em 15 dias", quote=None, message_id="3EB0REPLY00000000003", minutes_ago=1)
     _seen("isso", quote=CHARGE_ID, message_id="3EB0REPLY00000000004", minutes_ago=0)
     _seen("outra pessoa, outra cobrança", quote="3EB0CHARGE0000000002", sender=STRANGER,
@@ -743,6 +741,22 @@ def test_burst_about_the_same_charge_or_an_answered_one_is_fine(world):
     run(world.gestor().registrar(current, resumo="Em andamento.", retorno_em_dias=15))
 
     assert world.portal.calls[1][2].correlation.token == TOKEN
+
+
+def test_a_later_reply_to_an_answered_charge_also_blocks_the_burst(world):
+    """Answered or not, the later message is about another charge and the model saw both texts."""
+    world.charge_sent()
+    world.charge_sent(OTHER_TOKEN, "3EB0CHARGE0000000002")
+    world.journal.mark_answered(OTHER_TOKEN, "2026-11-30T12:00:00.000000Z")
+    current = _seen("estou vendo", quote=CHARGE_ID, message_id="3EB0REPLY00000000001", minutes_ago=2)
+    _seen("sobre a outra: na verdade 30 dias", quote="3EB0CHARGE0000000002", message_id="3EB0REPLY00000000002",
+          minutes_ago=1)
+
+    with pytest.raises(lg.GestorError) as error:
+        run(world.gestor().registrar(current, resumo="Em andamento.", retorno_em_dias=30))
+
+    assert error.value.code == "respostas_em_sequencia"
+    assert world.portal.calls == []
 
 
 def test_an_older_open_charge_is_not_revived_after_the_subject_changed(world):
@@ -1099,6 +1113,18 @@ def test_gateway_readiness_reads_the_whatsapp_section(monkeypatch, whatsapp, exp
         monkeypatch.delenv(name, raising=False)
 
     assert lg.gateway_ready(GROUP, config={"model": {"default": "m"}, "whatsapp": whatsapp}) == expected
+
+
+@pytest.mark.parametrize("shared", [False, "false", "no", 0])
+def test_gateway_readiness_needs_one_session_per_participant(monkeypatch, shared):
+    """With one session for the whole group the tools refuse to record, so charging would be pointless."""
+    import gateway.channel_scope as channel_scope
+
+    monkeypatch.setattr(channel_scope, "_last_section", channel_scope._UNSEEN)
+    config = {"group_sessions_per_user": shared, "whatsapp": {"channel_toolsets": {GROUP: ["licencas"]}}}
+
+    assert lg.gateway_ready(GROUP, config=config) == "gateway_sessao_compartilhada"
+    assert lg.gateway_ready(GROUP, config={**config, "group_sessions_per_user": True}) is None
 
 
 def test_gateway_readiness_with_an_unreadable_config_blocks(monkeypatch):

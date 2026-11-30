@@ -433,6 +433,10 @@ def gateway_ready(group_jid: str, *, config: object = _READ_CONFIG) -> str | Non
     if _truthy(mention) and group_jid not in _as_set(free):
         # Só mensagens que citam ou mencionam o Hermes chegariam: a resposta à pergunta dele se perderia.
         return "gateway_exige_mencao"
+    per_user = config.get("group_sessions_per_user", True) if isinstance(config, Mapping) else True
+    if not _truthy(per_user):
+        # Com uma sessão única do grupo as ferramentas de Licenças se recusam a registrar.
+        return "gateway_sessao_compartilhada"
     return None
 
 
@@ -672,7 +676,7 @@ class Gestor:
             if not message.received_at < other.received_at <= message.received_at + BURST_WINDOW:
                 continue
             theirs = subject(other)
-            if theirs is not _AMBIGUOUS and (theirs is None or same(theirs, found) or not unanswered(theirs)):
+            if theirs is not _AMBIGUOUS and (theirs is None or same(theirs, found)):
                 continue
             raise GestorError(
                 "respostas_em_sequencia",
