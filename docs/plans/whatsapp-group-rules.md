@@ -44,18 +44,41 @@ JIDs must be written exactly as WhatsApp reports them, quoted, with no spaces.
 A key that does not match leaves the group without tools; it never falls back
 to the platform toolsets.
 
+The gateway re-reads `config.yaml` on every message. If the file stops parsing,
+the last section read keeps applying; a gateway started on a file that does not
+parse gives WhatsApp groups no tools until the file is fixed.
+
+## Before turning it on for a group
+
+Slash commands are a separate gate. By default every allowed user of a group
+can run every slash command, including `/model`, `/codex-runtime` and `/yolo`,
+which change the gateway for all conversations. Restrict them in the same
+`whatsapp:` section:
+
+```yaml
+whatsapp:
+  group_allow_admin_from: ["<admin user id>"]
+  group_user_allowed_commands: []
+```
+
+With an admin listed, everyone else in groups keeps only `/help` and `/whoami`.
+
 ## Where it lives
 
 - `gateway/platforms/whatsapp.py`: `channel_prompt` on the message event.
 - `gateway/channel_scope.py`: `resolve_channel_toolsets`.
 - `gateway/run.py`: the two places that build an agent for a message (normal
   turn and `/background`) use the resolver and set the memory scope while the
-  agent is built.
+  agent is built. `/background` also carries the chat's `channel_prompts` text.
 - `tools/memory_tool.py`: `set_memory_scope` / `reset_memory_scope`. A
   `MemoryStore` keeps the scope it was created in, so the background review
   thread, which reuses the agent's store, stays in the group directory.
 
 ## Not covered
+
+- `whatsapp.channel_toolsets` is not in `DEFAULT_CONFIG` (`hermes_cli/config.py`).
+  A default there must stay distinguishable from an empty mapping, which scopes
+  every group.
 
 - Search over past conversations (`session_search`) is not limited to the
   group. Do not list that toolset for a group until it is.

@@ -18,6 +18,13 @@ DM = "5511999990000@s.whatsapp.net"
 CFG = {"whatsapp": {"channel_toolsets": {GROUP: ["memory"]}}}
 
 
+@pytest.fixture(autouse=True)
+def _forget_remembered_policy(monkeypatch):
+    import gateway.channel_scope as channel_scope
+
+    monkeypatch.setattr(channel_scope, "_last_section", channel_scope._UNSEEN)
+
+
 def test_configured_group_gets_exactly_its_toolsets():
     assert resolve(CFG, "whatsapp", "group", GROUP) == ["memory"]
 
@@ -61,6 +68,52 @@ def test_result_is_a_copy_of_the_configured_list():
     resolved = resolve(CFG, "whatsapp", "group", GROUP)
     resolved.append("terminal")
     assert CFG["whatsapp"]["channel_toolsets"][GROUP] == ["memory"]
+
+
+# The gateway re-reads config.yaml on every message and gets {} when the file
+# cannot be read or parsed. That must never switch group scoping off.
+
+
+def test_unreadable_config_keeps_the_last_group_policy():
+    assert resolve(CFG, "whatsapp", "group", GROUP) == ["memory"]
+
+    for unreadable in ({}, None, ["not", "a", "mapping"]):
+        assert resolve(unreadable, "whatsapp", "group", GROUP) == ["memory"]
+        assert resolve(unreadable, "whatsapp", "group", OTHER_GROUP) == ["hermes-group-none"]
+        assert resolve(unreadable, "whatsapp", "dm", DM) is None
+
+
+def test_removing_the_section_in_a_readable_config_is_an_opt_out():
+    assert resolve(CFG, "whatsapp", "group", GROUP) == ["memory"]
+
+    assert resolve({"model": {"default": "m"}}, "whatsapp", "group", GROUP) is None
+    assert resolve({}, "whatsapp", "group", GROUP) is None
+
+
+def _write_config(text):
+    from hermes_cli.config import get_config_path
+
+    path = get_config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize("broken", ["whatsapp: [unclosed\n", "- a\n- list\n", "just text\n"])
+def test_broken_config_file_with_no_policy_seen_fails_closed(broken):
+    _write_config(broken)
+
+    assert resolve({}, "whatsapp", "group", GROUP) == ["hermes-group-none"]
+    assert resolve({}, "whatsapp", "dm", DM) is None
+    assert resolve({}, "telegram", "group", GROUP) is None
+
+
+@pytest.mark.parametrize("content", [None, "", "# only a comment\n", "{}\n"])
+def test_missing_or_empty_config_file_keeps_today_behaviour(content):
+    if content is not None:
+        _write_config(content)
+
+    assert resolve({}, "whatsapp", "group", GROUP) is None
 
 
 def test_empty_toolset_resolves_to_no_tools():
@@ -240,6 +293,26 @@ def test_cached_agent_is_rebuilt_when_the_group_becomes_scoped(gateway_home, mon
     assert second["memory_dir"] == gateway_home / "memories" / "groups" / "120363433458879409"
 
 
+def test_gateway_keeps_the_group_scoped_while_the_config_is_broken(gateway_home):
+    scoped_dir = gateway_home / "memories" / "groups" / "120363433458879409"
+    assert _run("group", GROUP, "s-1")["kwargs"]["enabled_toolsets"] == ["memory"]
+
+    (gateway_home / "config.yaml").write_text("whatsapp: [unclosed\n", encoding="utf-8")
+    during = _run("group", GROUP, "s-2")
+
+    assert during["kwargs"]["enabled_toolsets"] == ["memory"]
+    assert during["memory_dir"] == scoped_dir
+
+
+def test_gateway_started_on_a_broken_config_gives_groups_no_tools(gateway_home):
+    (gateway_home / "config.yaml").write_text("whatsapp: [unclosed\n", encoding="utf-8")
+
+    built = _run("group", GROUP, "s-1")
+
+    assert built["kwargs"]["enabled_toolsets"] == ["hermes-group-none"]
+    assert built["memory_dir"] == gateway_home / "memories" / "groups" / "120363433458879409"
+
+
 def test_gateway_gives_an_unlisted_group_no_tools(gateway_home):
     assert _run("group", OTHER_GROUP, "s-other")["kwargs"]["enabled_toolsets"] == ["hermes-group-none"]
 
@@ -281,3 +354,47 @@ def test_background_task_follows_the_same_group_scope(gateway_home):
     assert in_group["memory_dir"] == memories / "groups" / "120363433458879409"
     assert in_dm["kwargs"]["enabled_toolsets"] == platform_toolsets
     assert in_dm["memory_dir"] == memories
+
+
+def test_background_task_carries_the_chat_rules(gateway_home):
+    runner = _runner()
+    adapter = MagicMock()
+    adapter.send = AsyncMock()
+    adapter.extract_media = lambda response: ([], response)
+    adapter.extract_images = lambda response: ([], response)
+    runner.adapters = {Platform.WHATSAPP: adapter}
+    source = SessionSource(
+        platform=Platform.WHATSAPP, chat_id=GROUP, chat_name="chat", chat_type="group", user_id=DM
+    )
+
+    asyncio.run(runner._run_background_task("ping", source, "bg-rules", channel_prompt="  Só Licenças.  "))
+    with_rules = _CapturingAgent.inits[-1]["kwargs"]
+    asyncio.run(runner._run_background_task("ping", source, "bg-plain"))
+    without_rules = _CapturingAgent.inits[-1]["kwargs"]
+
+    assert with_rules["ephemeral_system_prompt"] == "Só Licenças."
+    assert without_rules["ephemeral_system_prompt"] is None
+
+
+@pytest.mark.asyncio
+async def test_background_command_forwards_the_chat_rules():
+    from gateway.platforms.base import MessageEvent
+
+    runner = _runner()
+    runner._background_tasks = set()
+    seen = {}
+
+    async def fake_background(prompt, source, task_id, **kwargs):
+        seen.update(kwargs, prompt=prompt)
+
+    runner._run_background_task = fake_background
+    source = SessionSource(
+        platform=Platform.WHATSAPP, chat_id=GROUP, chat_name="chat", chat_type="group", user_id=DM
+    )
+    event = MessageEvent(text="/background resuma", source=source, channel_prompt="Só Licenças.")
+
+    await runner._handle_background_command(event)
+    await asyncio.gather(*runner._background_tasks)
+
+    assert seen["prompt"] == "resuma"
+    assert seen["channel_prompt"] == "Só Licenças."

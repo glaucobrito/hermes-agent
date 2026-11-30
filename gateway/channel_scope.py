@@ -14,10 +14,52 @@ directory. DMs, other platforms and installs without the section are untouched.
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Mapping
 
 NO_TOOLS_TOOLSET = "hermes-group-none"
 _WILDCARD_TOOLSETS = frozenset({"all", "*"})
+
+# The gateway re-reads config.yaml on every message and gets {} when the file
+# cannot be read or parsed. A typo in the file must not hand a scoped group the
+# platform toolsets and the shared memory, so the last section seen in a
+# readable config stays in force until a readable config says otherwise.
+_UNSEEN = object()  # no readable config seen yet
+_ABSENT = object()  # readable config without the section: scoping is off
+_last_section: object = _UNSEEN
+
+
+def _config_file_is_broken() -> bool:
+    """True when config.yaml exists but is not a YAML mapping (or cannot be read)."""
+    try:
+        import yaml
+
+        from hermes_cli.config import get_config_path
+
+        path = get_config_path()
+        if not path.exists():
+            return False
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except Exception:
+        return True
+    return data is not None and not isinstance(data, Mapping)
+
+
+def _channel_toolsets_section(user_config: object) -> object:
+    """The ``whatsapp.channel_toolsets`` value in force, or ``_ABSENT``."""
+    global _last_section
+    if isinstance(user_config, Mapping) and user_config:
+        whatsapp = user_config.get("whatsapp")
+        present = isinstance(whatsapp, Mapping) and "channel_toolsets" in whatsapp
+        _last_section = copy.deepcopy(whatsapp["channel_toolsets"]) if present else _ABSENT
+        return _last_section
+    # Nothing usable was read this time.
+    if _last_section is not _UNSEEN:
+        return _last_section
+    # Never saw a readable config: an absent or empty file is a plain install
+    # (scoping off); a file that does not parse may be hiding the section, so
+    # groups get the empty section and therefore no tools.
+    return None if _config_file_is_broken() else _ABSENT
 
 
 def resolve_channel_toolsets(
@@ -28,14 +70,14 @@ def resolve_channel_toolsets(
     ``None`` means "keep the platform toolsets": not WhatsApp, not a group, or no
     ``whatsapp.channel_toolsets`` section. Otherwise the list configured for the
     exact JID, or ``[NO_TOOLS_TOOLSET]`` when the entry is missing, malformed or
-    asks for every tool.
+    asks for every tool. While config.yaml is unreadable the last readable
+    section applies; with none to fall back on, groups get no tools.
     """
     if platform_key != "whatsapp" or chat_type != "group":
         return None
-    section = user_config.get("whatsapp") if isinstance(user_config, Mapping) else None
-    if not isinstance(section, Mapping) or "channel_toolsets" not in section:
+    scoped = _channel_toolsets_section(user_config)
+    if scoped is _ABSENT:
         return None
-    scoped = section["channel_toolsets"]
     entry = scoped.get(chat_id) if isinstance(scoped, Mapping) else None
     if not isinstance(entry, list) or not entry:
         return [NO_TOOLS_TOOLSET]
