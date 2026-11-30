@@ -208,7 +208,8 @@ class World:
         self.sent: list[tuple[str, str]] = []
         self.send_result: tuple[str, ...] | None = (CHARGE_ID,)
         self.health: dict | None = {
-            "status": "connected", "mode": "bot", "allowedGroupChats": [GROUP], "durable": {"enabled": False},
+            "status": "connected", "mode": "bot", "allowedGroupChats": [GROUP], "messagesPollAgeMs": 900,
+            "durable": {"enabled": False},
         }
         self.slept: list[float] = []
         self.gateway_block: str | None = None
@@ -335,6 +336,37 @@ def test_return_date_is_scheduled_at_window_opening_of_that_day(world):
         due_at="2026-12-15T07:30:00-03:00", timezone="America/Sao_Paulo"
     )
     assert result["proxima_cobranca"] == "15/12/2026"
+
+
+def test_days_are_counted_from_when_the_person_wrote(tmp_path):
+    """Written at 23:50 in Brasília, handled after midnight: "15 dias" still counts from the day it was said."""
+    world = World(tmp_path, now=datetime(2026, 12, 1, 3, 20, tzinfo=UTC))  # 00:20 de 01/12 em Brasília
+    world.charge_sent(days_ago=1)
+    late_night = lg.GroupMessage(
+        chat_id=GROUP, message_id="3EB0REPLY00000000008", sender_jid=ANA, sender_name="Ana", text="15 dias",
+        sent_at=datetime(2026, 12, 1, 2, 50, tzinfo=UTC), received_at=datetime(2026, 12, 1, 2, 51, tzinfo=UTC),
+        quote_id=CHARGE_ID, quote_actor=INSTANCE,
+    )
+
+    run(world.gestor().registrar(late_night, resumo="15 dias.", retorno_em_dias=15))
+
+    assert world.portal.calls[1][2].patch.next_contact.due_at == "2026-12-15T07:30:00-03:00"
+
+
+def test_a_return_day_that_has_already_arrived_is_refused(tmp_path):
+    world = World(tmp_path, now=datetime(2026, 12, 3, 13, 0, tzinfo=UTC))
+    world.charge_sent(days_ago=3)
+    stale = lg.GroupMessage(
+        chat_id=GROUP, message_id="3EB0REPLY00000000009", sender_jid=ANA, sender_name="Ana", text="amanhã",
+        sent_at=datetime(2026, 12, 1, 13, 0, tzinfo=UTC), received_at=datetime(2026, 12, 1, 13, 0, tzinfo=UTC),
+        quote_id=CHARGE_ID, quote_actor=INSTANCE,
+    )
+
+    with pytest.raises(lg.GestorError) as error:
+        run(world.gestor().registrar(stale, resumo="Amanhã.", retorno_em_dias=1))
+
+    assert error.value.code == "retorno_invalido"
+    assert world.portal.calls == []
 
 
 def test_tomorrow_is_counted_in_brasilia_not_utc(tmp_path):
@@ -746,6 +778,19 @@ def test_burst_about_the_same_charge_is_fine(world):
     assert world.portal.calls[1][2].correlation.token == TOKEN
 
 
+def test_a_later_reply_blocks_however_long_the_turn_took(world):
+    """A long agent turn can merge replies sent many minutes apart; elapsed time proves nothing."""
+    world.charge_sent(days_ago=1)
+    world.charge_sent(OTHER_TOKEN, "3EB0CHARGE0000000002", days_ago=1)
+    current = _seen("a primeira ok", quote=CHARGE_ID, message_id="3EB0REPLY00000000001", minutes_ago=45)
+    _seen("a segunda na prefeitura", quote="3EB0CHARGE0000000002", message_id="3EB0REPLY00000000002", minutes_ago=5)
+
+    with pytest.raises(lg.GestorError) as error:
+        run(world.gestor().registrar(current, resumo="Ok.", retorno_em_dias=10))
+
+    assert error.value.code == "respostas_em_sequencia"
+
+
 def test_a_later_reply_to_an_answered_charge_also_blocks_the_burst(world):
     """Answered or not, the later message is about another charge and the model saw both texts."""
     world.charge_sent()
@@ -1100,6 +1145,13 @@ def test_portal_window_answer_is_respected(world):
         ({"status": "connected", "allowedGroupChats": [GROUP]}, "bridge_nao_ouve_o_grupo"),
         ({"status": "connected", "mode": "bot", "allowedGroupChats": [OTHER_GROUP]}, "bridge_nao_ouve_o_grupo"),
         ({"status": "connected", "mode": "bot"}, "bridge_nao_ouve_o_grupo"),
+        ({"status": "connected", "mode": "bot", "allowedGroupChats": [GROUP]}, "gateway_nao_esta_ouvindo"),
+        ({"status": "connected", "mode": "bot", "allowedGroupChats": [GROUP], "messagesPollAgeMs": None},
+         "gateway_nao_esta_ouvindo"),
+        ({"status": "connected", "mode": "bot", "allowedGroupChats": [GROUP], "messagesPollAgeMs": 120000},
+         "gateway_nao_esta_ouvindo"),
+        ({"status": "connected", "mode": "bot", "allowedGroupChats": [GROUP], "messagesPollAgeMs": True},
+         "gateway_nao_esta_ouvindo"),
     ],
 )
 def test_nothing_is_claimed_when_the_bridge_cannot_send(world, health, state):

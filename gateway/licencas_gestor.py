@@ -83,8 +83,8 @@ OPEN_CHARGE_MAX_AGE: Final = timedelta(days=30)
 CONVERSATION_MAX_AGE: Final = timedelta(hours=24)
 #: Uma citação que o diário não conhece só conduz a conversa enquanto a troca está em curso.
 UNKNOWN_QUOTE_MAX_AGE: Final = timedelta(minutes=30)
-#: Mensagens da mesma pessoa tão próximas que podem ter chegado ao modelo num turno só.
-BURST_WINDOW: Final = timedelta(minutes=10)
+#: Há quanto tempo, no máximo, o gateway buscou mensagens na bridge para contar como "ouvindo".
+GATEWAY_POLL_MAX_AGE_MS: Final = 60_000
 PENDING_MAX_AGE: Final = timedelta(days=7)
 #: Uma mensagem anterior ou posterior que aponta para mais de uma cobrança: nem assunto, nem continuação.
 _AMBIGUOUS: Final = lc.ReplyCorrelation(quote_message_id=None, token=None)
@@ -680,10 +680,11 @@ class Gestor:
             )
         # Mensagens que chegam enquanto o agente está ocupado são juntadas à primeira e viram um turno
         # só, com o id da primeira. Se uma mensagem POSTERIOR aponta para outra cobrança, não dá para
-        # saber qual o modelo está registrando: nenhuma é gravada. Uma nova resposta, sozinha, passa:
-        # nada chegou depois dela.
+        # saber qual o modelo está registrando: nenhuma é gravada. Não importa quanto tempo depois:
+        # se ela já existe enquanto esta ainda é a mensagem do turno, pode estar nele. Uma nova
+        # resposta, sozinha, passa: nada chegou depois dela.
         for other in others:
-            if not message.received_at < other.received_at <= message.received_at + BURST_WINDOW:
+            if other.received_at <= message.received_at:
                 continue
             theirs = subject(other)
             if theirs is not _AMBIGUOUS and (theirs is None or same(theirs, found)):
@@ -700,17 +701,21 @@ class Gestor:
         oldest = _micros(self._now() - OPEN_CHARGE_MAX_AGE)
         return [c for c in charges if not c.get("answered_at") and str(c.get("sent_at", "")) >= oldest]
 
-    def _due_at(self, retorno_em_dias: object, data_retorno: object) -> str | None:
-        """Instante da próxima cobrança: o dia pedido, na abertura da janela em Brasília."""
+    def _due_at(self, retorno_em_dias: object, data_retorno: object, wrote_at: datetime) -> str | None:
+        """Instante da próxima cobrança: o dia pedido, na abertura da janela em Brasília.
+
+        "Em N dias" conta do dia em que a pessoa escreveu; o dia resultante tem de ser futuro agora.
+        """
         if retorno_em_dias is None and data_retorno is None:
             return None
         today = self._now().astimezone(_ZONE).date()
+        said_on = min(wrote_at.astimezone(_ZONE).date(), today)
         if retorno_em_dias is not None and data_retorno is not None:
             raise GestorError("retorno_invalido", "Informe retorno_em_dias ou data_retorno, não os dois.")
         if retorno_em_dias is not None:
             if isinstance(retorno_em_dias, bool) or not isinstance(retorno_em_dias, int):
                 raise GestorError("retorno_invalido", "retorno_em_dias deve ser um número inteiro de dias.")
-            days = retorno_em_dias
+            days = retorno_em_dias + (said_on - today).days
         else:
             try:
                 days = (date.fromisoformat(data_retorno) - today).days  # type: ignore[arg-type]
@@ -743,7 +748,7 @@ class Gestor:
             raise GestorError("resumo_invalido", f"O resumo passa de {rp.MAX_SUMMARY_CHARS} caracteres.")
         if situacao is not None and situacao not in SITUACOES:
             raise GestorError("situacao_invalida", "Situação fora da lista: " + ", ".join(SITUACOES) + ".")
-        due_at = self._due_at(retorno_em_dias, data_retorno)
+        due_at = self._due_at(retorno_em_dias, data_retorno, message.sent_at)
         correlation = self._correlation(message, codigo)
         if not _claim_registration(message):
             raise GestorError(
@@ -938,6 +943,11 @@ class Gestor:
         if health.get("mode") != "bot" or not isinstance(groups, list) or self._group not in groups:
             # Fora do modo bot, ou sem o grupo liberado, a bridge descarta as respostas dos participantes.
             return "bridge_nao_ouve_o_grupo"
+        poll_age = health.get("messagesPollAgeMs")
+        polling = isinstance(poll_age, int | float) and not isinstance(poll_age, bool)
+        if not polling or not 0 <= poll_age <= GATEWAY_POLL_MAX_AGE_MS:
+            # Ninguém está buscando as mensagens na bridge (gateway parado ou WhatsApp desligado nele).
+            return "gateway_nao_esta_ouvindo"
         if await bridge.participants() is None:
             # A conta logada na bridge não enxerga o grupo configurado.
             return "grupo_inacessivel"

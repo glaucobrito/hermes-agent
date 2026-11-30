@@ -541,7 +541,9 @@ app.use((req, res, next) => {
 installDurableRoutes(app, durable, undefined, scopeEvidenceFor);
 
 // Poll for new messages (long-poll style)
+let lastMessagesPollAt = 0;
 app.get('/messages', (req, res) => {
+  lastMessagesPollAt = Date.now();
   const msgs = messageQueue.splice(0, messageQueue.length);
   res.json(msgs);
 });
@@ -768,6 +770,8 @@ app.get('/inbound-policy', (req, res) => {
   res.json({
     mode: WHATSAPP_MODE,
     allowedGroupChats: Array.from(ALLOWED_GROUP_CHATS),
+    // Milliseconds since a gateway last fetched /messages; null = nobody has polled yet.
+    messagesPollAgeMs: lastMessagesPollAt ? Date.now() - lastMessagesPollAt : null,
   });
 });
 
