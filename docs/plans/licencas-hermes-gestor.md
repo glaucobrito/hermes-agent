@@ -57,9 +57,13 @@ context directory.
 ## Turning it on for a group
 
 1. Stop `hermes-licencas-connector.service` (same principal and policy).
-2. Remove the group from `WHATSAPP_DURABLE_GROUP_IDS` and remove the connector
-   guard (`<HERMES_HOME>/licencas/`). Until both are gone the agent never sees
-   the group's messages, and `cobrar` refuses to run.
+2. Remove the group from `WHATSAPP_DURABLE_GROUP_IDS` and release it from the
+   connector guard: remove `<HERMES_HOME>/licencas/` (manifest and adoption
+   marker) and, if the base `config.yaml` has a `licencas_followup` section
+   naming the group, remove that too (the guard protects that JID even
+   without a manifest and with `enabled: false`). Until all of this is gone
+   the agent never sees the group's messages and `cobrar` answers
+   `grupo_sob_guarda`. Check after the restart that `cobrar` no longer does.
 3. `WHATSAPP_GROUP_ALLOWED_CHATS=<group jid>` in the gateway environment, so
    that participants other than `WHATSAPP_ALLOWED_USERS` are heard in that
    group. DMs are unaffected.
