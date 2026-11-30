@@ -174,6 +174,72 @@ def test_gateway_builds_the_group_agent_with_only_its_toolsets(gateway_home):
     assert _run("group", GROUP, "s-group")["kwargs"]["enabled_toolsets"] == ["memory"]
 
 
+def test_gateway_builds_each_agent_inside_its_own_memory(gateway_home):
+    from tools.memory_tool import get_memory_dir
+
+    memories = gateway_home / "memories"
+
+    assert _run("group", GROUP, "s-group")["memory_dir"] == memories / "groups" / "120363433458879409"
+    assert _run("dm", DM, "s-dm")["memory_dir"] == memories
+    # A group with no entry has no tools, and must not see the private memory in its prompt either.
+    assert _run("group", OTHER_GROUP, "s-other")["memory_dir"] == memories / "groups" / "120363000000000001"
+    assert _run("dm", DM, "s-dm-2")["memory_dir"] == memories
+    assert get_memory_dir() == memories
+
+
+def test_gateway_without_the_section_keeps_groups_on_the_shared_memory(gateway_home):
+    (gateway_home / "config.yaml").write_text("platform_toolsets:\n  whatsapp: [web, memory]\n", encoding="utf-8")
+
+    built = _run("group", GROUP, "s-group")
+
+    assert built["memory_dir"] == gateway_home / "memories"
+    assert {"web", "memory"} <= set(built["kwargs"]["enabled_toolsets"])
+
+
+def test_cached_agent_is_rebuilt_when_the_group_becomes_scoped(gateway_home, monkeypatch):
+    import threading
+    from collections import OrderedDict
+
+    # Keep everything else in the cache signature still (the tool registry
+    # generation moves during a first run), so only the scope can change it.
+    monkeypatch.setattr(
+        gateway_run.GatewayRunner, "_extract_cache_busting_config", classmethod(lambda cls, cfg: {})
+    )
+    (gateway_home / "config.yaml").write_text("platform_toolsets:\n  whatsapp: [memory]\n", encoding="utf-8")
+    runner = _runner()
+    runner._agent_cache = OrderedDict()
+    runner._agent_cache_lock = threading.Lock()
+    source = SessionSource(
+        platform=Platform.WHATSAPP, chat_id=GROUP, chat_name="chat", chat_type="group", user_id=DM
+    )
+
+    def turn():
+        asyncio.run(
+            runner._run_agent(
+                message="ping", context_prompt="", history=[], source=source,
+                session_id="s-group", session_key="agent:main:whatsapp:group:" + GROUP,
+            )
+        )
+        return _CapturingAgent.inits[-1]
+
+    first = turn()
+    turn()
+    assert len(_CapturingAgent.inits) == 1, "same config must reuse the cached agent"
+
+    same_toolsets = ", ".join(first["kwargs"]["enabled_toolsets"])
+    (gateway_home / "config.yaml").write_text(
+        "platform_toolsets:\n  whatsapp: [memory]\n"
+        f'whatsapp:\n  channel_toolsets:\n    "{GROUP}": [{same_toolsets}]\n',
+        encoding="utf-8",
+    )
+    second = turn()
+
+    assert first["kwargs"]["enabled_toolsets"] == second["kwargs"]["enabled_toolsets"]
+    assert len(_CapturingAgent.inits) == 2
+    assert first["memory_dir"] == gateway_home / "memories"
+    assert second["memory_dir"] == gateway_home / "memories" / "groups" / "120363433458879409"
+
+
 def test_gateway_gives_an_unlisted_group_no_tools(gateway_home):
     assert _run("group", OTHER_GROUP, "s-other")["kwargs"]["enabled_toolsets"] == ["hermes-group-none"]
 
@@ -185,3 +251,33 @@ def test_gateway_keeps_the_platform_toolsets_for_dms(gateway_home):
 
     assert {"web", "memory", "terminal"} <= set(expected)
     assert _run("dm", DM, "s-dm")["kwargs"]["enabled_toolsets"] == expected
+
+
+def _background(chat_type, chat_id, task_id):
+    runner = _runner()
+    adapter = MagicMock()
+    adapter.send = AsyncMock()
+    adapter.extract_media = lambda response: ([], response)
+    adapter.extract_images = lambda response: ([], response)
+    runner.adapters = {Platform.WHATSAPP: adapter}
+    source = SessionSource(
+        platform=Platform.WHATSAPP, chat_id=chat_id, chat_name="chat", chat_type=chat_type, user_id=DM
+    )
+    asyncio.run(runner._run_background_task("ping", source, task_id))
+    adapter.send.assert_awaited()
+    return _CapturingAgent.inits[-1]
+
+
+def test_background_task_follows_the_same_group_scope(gateway_home):
+    from hermes_cli.tools_config import _get_platform_tools
+
+    memories = gateway_home / "memories"
+    platform_toolsets = sorted(_get_platform_tools(gateway_run._load_gateway_config(), "whatsapp"))
+
+    in_group = _background("group", GROUP, "bg-group")
+    in_dm = _background("dm", DM, "bg-dm")
+
+    assert in_group["kwargs"]["enabled_toolsets"] == ["memory"]
+    assert in_group["memory_dir"] == memories / "groups" / "120363433458879409"
+    assert in_dm["kwargs"]["enabled_toolsets"] == platform_toolsets
+    assert in_dm["memory_dir"] == memories

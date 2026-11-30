@@ -29,6 +29,7 @@ import os
 import re
 import tempfile
 from contextlib import contextmanager
+from contextvars import ContextVar, Token
 from pathlib import Path
 from hermes_constants import get_hermes_home
 from typing import Dict, Any, List, Optional
@@ -53,8 +54,46 @@ logger = logging.getLogger(__name__)
 # constant was cached at import time and could go stale if a profile switch
 # happened after the first import.
 def get_memory_dir() -> Path:
-    """Return the profile-scoped memories directory."""
-    return get_hermes_home() / "memories"
+    """Return the profile-scoped memories directory.
+
+    Inside a group scope (see :func:`set_memory_scope`) this is that group's
+    own directory, ``memories/groups/<digits of the JID>``.
+    """
+    base = get_hermes_home() / "memories"
+    scope = _memory_scope.get()
+    return base / "groups" / scope if scope else base
+
+
+# Group whose agent is being built: the digits of its JID, or None for every
+# other conversation. The gateway sets it while it builds the agent of a scoped
+# WhatsApp group; a MemoryStore keeps for life the scope it was created in, so
+# whatever touches the store later (background review thread, prompt rebuild)
+# stays in that group's directory.
+_memory_scope: ContextVar[Optional[str]] = ContextVar("hermes_memory_scope", default=None)
+
+
+def set_memory_scope(group_jid: Optional[str]) -> Token:
+    """Scope memory to one group for the current context; ``None`` clears it.
+
+    The directory name is made only of the ASCII digits before the ``@``, so a
+    JID can never name a path outside ``memories/groups/``. A JID without
+    digits raises ``ValueError`` and leaves the scope untouched.
+    """
+    if group_jid is None:
+        return _memory_scope.set(None)
+    digits = (
+        re.sub(r"[^0-9]", "", group_jid.partition("@")[0])
+        if isinstance(group_jid, str)
+        else ""
+    )
+    if not digits:
+        raise ValueError("memory scope needs a group JID with digits before the @")
+    return _memory_scope.set(digits)
+
+
+def reset_memory_scope(token: Token) -> None:
+    """Restore the scope that was in force before :func:`set_memory_scope`."""
+    _memory_scope.reset(token)
 
 ENTRY_DELIMITER = "\n§\n"
 
@@ -122,10 +161,20 @@ class MemoryStore:
         self.user_char_limit = user_char_limit
         # Frozen snapshot for system prompt -- set once at load_from_disk()
         self._system_prompt_snapshot: Dict[str, str] = {"memory": "", "user": ""}
+        # The store belongs to the conversation that created it (see _memory_scope).
+        self._scope: Optional[str] = _memory_scope.get()
+
+    def _dir(self) -> Path:
+        """This store's directory, whatever scope the calling thread is in."""
+        token = _memory_scope.set(self._scope)
+        try:
+            return get_memory_dir()
+        finally:
+            _memory_scope.reset(token)
 
     def load_from_disk(self):
         """Load entries from MEMORY.md and USER.md, capture system prompt snapshot."""
-        mem_dir = get_memory_dir()
+        mem_dir = self._dir()
         mem_dir.mkdir(parents=True, exist_ok=True)
 
         self.memory_entries = self._read_file(mem_dir / "MEMORY.md")
@@ -178,9 +227,8 @@ class MemoryStore:
                     pass
             fd.close()
 
-    @staticmethod
-    def _path_for(target: str) -> Path:
-        mem_dir = get_memory_dir()
+    def _path_for(self, target: str) -> Path:
+        mem_dir = self._dir()
         if target == "user":
             return mem_dir / "USER.md"
         return mem_dir / "MEMORY.md"
@@ -196,7 +244,7 @@ class MemoryStore:
 
     def save_to_disk(self, target: str):
         """Persist entries to the appropriate file. Called after every mutation."""
-        get_memory_dir().mkdir(parents=True, exist_ok=True)
+        self._dir().mkdir(parents=True, exist_ok=True)
         self._write_file(self._path_for(target), self._entries_for(target))
 
     def _entries_for(self, target: str) -> List[str]:

@@ -11410,6 +11410,7 @@ class GatewayRunner:
                 if _scoped_toolsets is not None
                 else _get_platform_tools(user_config, platform_key)
             )
+            _memory_scope_jid = source.chat_id if _scoped_toolsets is not None else None
             agent_cfg = user_config.get("agent") or {}
             disabled_toolsets = agent_cfg.get("disabled_toolsets") or None
 
@@ -11438,6 +11439,12 @@ class GatewayRunner:
                         logger.warning("Background task vision enrichment failed: %s", e)
 
             def run_sync():
+                # A scoped group's memory lives in its own directory; the store
+                # binds to the scope while the agent is built. If AIAgent()
+                # raises, the scope dies with this run's context copy
+                # (_run_in_executor_with_context).
+                from tools.memory_tool import reset_memory_scope, set_memory_scope
+                _memory_token = set_memory_scope(_memory_scope_jid)
                 agent = AIAgent(
                     model=turn_route["model"],
                     **turn_route["runtime"],
@@ -11466,6 +11473,7 @@ class GatewayRunner:
                     session_db=self._session_db,
                     fallback_model=self._fallback_model,
                 )
+                reset_memory_scope(_memory_token)
                 try:
                     return agent.run_conversation(
                         user_message=enriched_prompt,
@@ -15476,6 +15484,7 @@ class GatewayRunner:
             if _scoped_toolsets is not None
             else _get_platform_tools(user_config, platform_key)
         )
+        _memory_scope_jid = source.chat_id if _scoped_toolsets is not None else None
         agent_cfg_local = user_config.get("agent") or {}
         disabled_toolsets = agent_cfg_local.get("disabled_toolsets") or None
 
@@ -16289,7 +16298,12 @@ class GatewayRunner:
                 turn_route["runtime"],
                 enabled_toolsets,
                 combined_ephemeral,
-                cache_keys=self._extract_cache_busting_config(user_config),
+                # The memory scope is part of the agent: a cached agent built
+                # before the group was scoped must not be reused after.
+                cache_keys={
+                    **self._extract_cache_busting_config(user_config),
+                    "memory.scope": _memory_scope_jid,
+                },
             )
             agent = None
             _cache_lock = getattr(self, "_agent_cache_lock", None)
@@ -16310,7 +16324,13 @@ class GatewayRunner:
                         logger.debug("Reusing cached agent for session %s", session_key)
 
             if agent is None:
-                # Config changed or first message — create fresh agent
+                # Config changed or first message — create fresh agent.
+                # A scoped group's memory lives in its own directory; the store
+                # binds to the scope while the agent is built. If AIAgent()
+                # raises, the scope dies with this run's context copy
+                # (_run_in_executor_with_context).
+                from tools.memory_tool import reset_memory_scope, set_memory_scope
+                _memory_token = set_memory_scope(_memory_scope_jid)
                 agent = AIAgent(
                     model=turn_route["model"],
                     **turn_route["runtime"],
@@ -16342,6 +16362,7 @@ class GatewayRunner:
                     session_db=self._session_db,
                     fallback_model=self._fallback_model,
                 )
+                reset_memory_scope(_memory_token)
                 if _cache_lock and _cache is not None:
                     with _cache_lock:
                         _cache[session_key] = (agent, _sig)
