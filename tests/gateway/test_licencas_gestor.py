@@ -451,7 +451,7 @@ def test_quote_the_journal_does_not_know_is_left_for_the_portal_to_decide(world)
 def test_quote_the_portal_rejects_never_lands_on_another_charge(world):
     """Quoting a colleague's message is not an answer to the only open charge."""
     world.charge_sent()
-    _seen("estou vendo", quote=CHARGE_ID, message_id="3EB0REPLY00000000001", minutes_ago=5)
+    _seen("estou vendo", quote=CHARGE_ID, message_id="3EB0REPLY00000000001", minutes_ago=45)
     world.portal.fail["record"] = [rejected(400, "invalid_correlation")]
 
     with pytest.raises(lg.GestorError) as error:
@@ -496,6 +496,70 @@ def test_an_old_unrelated_quote_does_not_hijack_a_later_plain_answer(world):
     ))
 
     assert world.portal.calls[1][2].correlation == lc.ReplyCorrelation(quote_message_id=None, token=TOKEN)
+
+
+def test_code_from_the_model_cannot_override_what_the_message_points_to(world):
+    """Ana quoted charge A; a code for charge B must not move her answer to B."""
+    world.charge_sent()
+    world.charge_sent(OTHER_TOKEN, "3EB0CHARGE0000000002")
+    gestor = world.gestor()
+
+    with pytest.raises(lg.GestorError) as error:
+        run(gestor.registrar(message(quote=CHARGE_ID), resumo="Em andamento.", codigo=OTHER_TOKEN))
+    assert error.value.code == "codigo_conflitante"
+    assert world.portal.calls == []
+
+    with pytest.raises(lg.GestorError) as error:
+        run(gestor.registrar(message(quote="3EB0SOMEONEELSE00001"), resumo="Em andamento.", codigo=OTHER_TOKEN))
+    assert error.value.code == "codigo_conflitante"
+
+    run(gestor.registrar(message(quote=CHARGE_ID), resumo="Em andamento.", codigo=TOKEN))
+    assert world.portal.calls[1][2].correlation == lc.ReplyCorrelation(quote_message_id=CHARGE_ID, token=TOKEN)
+
+
+def test_replies_to_different_charges_in_a_burst_are_not_recorded_blindly(world):
+    """Messages sent in quick succession can reach the model as one turn: the tool cannot tell which
+    one the model is recording, so it records none until they come one at a time."""
+    world.charge_sent()
+    world.charge_sent(OTHER_TOKEN, "3EB0CHARGE0000000002")
+    _seen("o segundo está na prefeitura, 20 dias", quote="3EB0CHARGE0000000002",
+          message_id="3EB0REPLY00000000002", minutes_ago=0)
+
+    with pytest.raises(lg.GestorError) as error:
+        run(world.gestor().registrar(message(quote=CHARGE_ID), resumo="Na prefeitura.", retorno_em_dias=20))
+
+    assert error.value.code == "respostas_em_sequencia"
+    assert world.portal.calls == []
+
+
+def test_burst_about_the_same_charge_or_an_answered_one_is_fine(world):
+    world.charge_sent()
+    world.charge_sent(OTHER_TOKEN, "3EB0CHARGE0000000002")
+    world.journal.mark_answered(OTHER_TOKEN, "2026-11-30T12:00:00.000000Z")
+    _seen("já respondi a outra", quote="3EB0CHARGE0000000002", message_id="3EB0REPLY00000000000", minutes_ago=3)
+    _seen("e cobra em 15 dias", quote=None, message_id="3EB0REPLY00000000002", minutes_ago=0)
+    _seen("isso", quote=CHARGE_ID, message_id="3EB0REPLY00000000003", minutes_ago=0)
+    _seen("outra pessoa, outra cobrança", quote="3EB0CHARGE0000000002", sender=STRANGER,
+          message_id="3EB0OTHERPERSON00001", minutes_ago=0)
+
+    run(world.gestor().registrar(message(quote=CHARGE_ID), resumo="Em andamento.", retorno_em_dias=15))
+
+    assert world.portal.calls[1][2].correlation.token == TOKEN
+
+
+def test_an_answered_charge_is_not_an_implicit_anchor(world):
+    """Ana answered charge A an hour ago; her plain reply now is about the only charge still open."""
+    world.charge_sent()
+    world.charge_sent(OTHER_TOKEN, "3EB0CHARGE0000000002")
+    world.journal.mark_answered(TOKEN, "2026-11-30T12:00:00.000000Z")
+    _seen("a primeira está ok", quote=CHARGE_ID, message_id="3EB0REPLY00000000001", minutes_ago=60)
+
+    run(world.gestor().registrar(
+        message("a outra também, 10 dias", quote=None, message_id="3EB0REPLY00000000002"),
+        resumo="Ok.", retorno_em_dias=10,
+    ))
+
+    assert world.portal.calls[1][2].correlation == lc.ReplyCorrelation(quote_message_id=None, token=OTHER_TOKEN)
 
 
 def test_bot_messages_are_remembered_per_chat_and_bounded():

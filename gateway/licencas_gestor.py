@@ -82,6 +82,8 @@ OPEN_CHARGE_MAX_AGE: Final = timedelta(days=30)
 CONVERSATION_MAX_AGE: Final = timedelta(hours=24)
 #: Uma citação que o diário não conhece só conduz a conversa enquanto a troca está em curso.
 UNKNOWN_QUOTE_MAX_AGE: Final = timedelta(minutes=30)
+#: Mensagens da mesma pessoa tão próximas que podem ter chegado ao modelo num turno só.
+BURST_WINDOW: Final = timedelta(minutes=10)
 PENDING_MAX_AGE: Final = timedelta(days=7)
 #: Recusas do recibo que nenhuma correção faz passar (as demais ficam pendentes).
 _CONFIRM_TERMINAL: Final = frozenset({"receipt_conflict", "fence_stale", "intent_missing"})
@@ -192,8 +194,8 @@ def _person(jid: str) -> str:
     return f"{user.partition(':')[0]}@{domain}"
 
 
-def earlier_messages_from(message: GroupMessage, *, since: datetime) -> list[GroupMessage]:
-    """O que a mesma pessoa disse antes nesta conversa, da mais recente para a mais antiga."""
+def other_messages_from(message: GroupMessage) -> list[GroupMessage]:
+    """As outras mensagens lembradas da mesma pessoa nesta conversa, da mais recente para a mais antiga."""
     person = _person(message.sender_jid)
     with _recent_lock:
         candidates = list(_recent.values())
@@ -203,7 +205,6 @@ def earlier_messages_from(message: GroupMessage, *, since: datetime) -> list[Gro
         if other.chat_id == message.chat_id
         and other.message_id != message.message_id
         and _person(other.sender_jid) == person
-        and since <= other.received_at <= message.received_at
     ]
 
 
@@ -487,16 +488,16 @@ class Gestor:
 
         Cada mensagem aponta, sozinha, para no máximo um assunto: a cobrança citada ou cujo código
         ela traz. Citar a pergunta do próprio Hermes, ou não citar nada, é continuar a conversa: vale
-        o assunto da mensagem anterior da mesma pessoa. Citar qualquer outra coisa pode ser uma
-        cobrança anterior a este diário; essa citação vai sozinha ao Portal e, se ele não a
-        reconhecer, nada é gravado: nunca se troca por outra cobrança.
+        o assunto da mensagem anterior da mesma pessoa, se essa cobrança ainda não foi respondida.
+        Citar qualquer outra coisa pode ser uma cobrança anterior a este diário; essa citação vai
+        sozinha ao Portal e, se ele não a reconhecer, nada é gravado: nunca se troca por outra
+        cobrança. O código vindo do modelo só vale quando a mensagem não aponta para nada.
         """
-        if codigo is not None:
-            if lc._PROMPT_TOKEN.fullmatch(codigo) is None:
-                raise GestorError("codigo_invalido", "O código da cobrança não tem o formato esperado.")
-            return lc.ReplyCorrelation(quote_message_id=None, token=codigo)
+        if codigo is not None and lc._PROMPT_TOKEN.fullmatch(codigo) is None:
+            raise GestorError("codigo_invalido", "O código da cobrança não tem o formato esperado.")
         charges = self._journal.snapshot()["charges"]
         by_message = {mid: charge for charge in charges for mid in charge.get("message_ids", [])}
+        answered = {charge.get("token") for charge in charges if charge.get("answered_at")}
         now = self._now()
 
         def subject(candidate: GroupMessage) -> lc.ReplyCorrelation | None:
@@ -510,24 +511,65 @@ class Gestor:
                 return lc.ReplyCorrelation(quote_message_id=None, token=codes[0])
             if quote is None or is_bot_message(candidate.chat_id, quote):
                 return None
-            if candidate is not message and now - candidate.received_at > UNKNOWN_QUOTE_MAX_AGE:
-                return None
             return lc.ReplyCorrelation(quote_message_id=quote, token=None)
 
-        for candidate in (message, *earlier_messages_from(message, since=now - CONVERSATION_MAX_AGE)):
-            found = subject(candidate)
-            if found is not None:
-                return found
-        open_charges = self._open_charges(charges)
-        if len(open_charges) == 1:
-            return lc.ReplyCorrelation(quote_message_id=None, token=open_charges[0].get("token"))
-        if not open_charges:
-            raise GestorError("sem_cobranca_aberta", "Não há cobrança enviada aguardando resposta.")
-        raise GestorError(
-            "cobranca_ambigua",
-            "Há mais de uma cobrança aguardando resposta. Peça para a pessoa responder citando a mensagem da "
-            "cobrança, ou use licencas_cobrancas_abertas e informe o código.",
-        )
+        def same(a: lc.ReplyCorrelation, b: lc.ReplyCorrelation) -> bool:
+            if a.token is not None and b.token is not None:
+                return a.token == b.token
+            return a.token is None and b.token is None and a.quote_message_id == b.quote_message_id
+
+        others = other_messages_from(message)
+        own = subject(message)
+        if codigo is not None:
+            given = lc.ReplyCorrelation(quote_message_id=None, token=codigo)
+            if own is not None and not same(own, given):
+                raise GestorError(
+                    "codigo_conflitante",
+                    "A mensagem aponta para outra cobrança. Não informe código quando a pessoa citou a cobrança.",
+                )
+            found = own if own is not None else given
+        else:
+            found = own
+        if found is None:
+            for earlier in others:
+                age = now - earlier.received_at
+                if earlier.received_at > message.received_at or age > CONVERSATION_MAX_AGE:
+                    continue
+                anchor = subject(earlier)
+                if anchor is None or anchor.token in answered:
+                    continue
+                if anchor.token is None and age > UNKNOWN_QUOTE_MAX_AGE:
+                    continue
+                found = anchor
+                break
+        if found is None:
+            open_charges = self._open_charges(charges)
+            if len(open_charges) == 1:
+                found = lc.ReplyCorrelation(quote_message_id=None, token=open_charges[0].get("token"))
+            elif not open_charges:
+                raise GestorError("sem_cobranca_aberta", "Não há cobrança enviada aguardando resposta.")
+            else:
+                raise GestorError(
+                    "cobranca_ambigua",
+                    "Há mais de uma cobrança aguardando resposta. Peça para a pessoa responder citando a "
+                    "mensagem da cobrança, ou use licencas_cobrancas_abertas e informe o código.",
+                )
+        # Mensagens em sequência podem ter chegado ao modelo como um turno só. Se outra delas aponta
+        # para uma cobrança diferente e ainda sem resposta, não dá para saber qual o modelo está
+        # registrando: nenhuma é gravada.
+        for other in others:
+            if abs(other.received_at - message.received_at) > BURST_WINDOW:
+                continue
+            theirs = subject(other)
+            if theirs is None or same(theirs, found) or theirs.token in answered:
+                continue
+            raise GestorError(
+                "respostas_em_sequencia",
+                "A pessoa respondeu a mais de uma cobrança em seguida e não dá para saber qual resposta é de "
+                "qual. Não registre nada agora: peça para ela responder uma cobrança por vez, citando a "
+                "mensagem, e esperar a sua confirmação antes da seguinte.",
+            )
+        return found
 
     def _open_charges(self, charges: list[dict[str, Any]]) -> list[dict[str, Any]]:
         oldest = _micros(self._now() - OPEN_CHARGE_MAX_AGE)
